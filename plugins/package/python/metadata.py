@@ -33,6 +33,13 @@ COMMAND_METADATA = {
 			Attribute(id="product_name", description="The name of the product.", data_type="str"),
 			Attribute(id="product_description", description="The description of the product.", data_type="str"),
 			Attribute(id="product_advice", description="The advice of the product.", data_type="str", selected=False),
+			Attribute(id="product_icon_exists", description="Whether the product has an icon.", data_type="bool"),
+			Attribute(id="product_icon_variant", description="The product icon variant.", data_type="str"),
+			Attribute(id="product_icon_media_type", description="The media type of the product icon.", data_type="str"),
+			Attribute(id="product_icon_width", description="The width of the product icon in pixels.", data_type="int"),
+			Attribute(id="product_icon_height", description="The height of the product icon in pixels.", data_type="int"),
+			Attribute(id="product_icon_size", description="The size of the product icon in bytes.", data_type="int"),
+			Attribute(id="product_icon_hash", description="The BLAKE3 hash of the product icon.", data_type="str"),
 		]
 	),
 	"package_install": Metadata(

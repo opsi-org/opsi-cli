@@ -9,6 +9,8 @@ test_package.py is a test file for the package plugin.
 
 import re
 import shutil
+import struct
+import zlib
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -123,6 +125,17 @@ def create_dir_and_write_files(
 		(dir_path / CONTROL_FILE_NAME).write_text(control_file_content)
 	if control_toml_content is not None:
 		(dir_path / CONTROL_TOML_FILE_NAME).write_text(control_toml_content)
+
+
+def create_test_product_icon() -> bytes:
+	def png_chunk(chunk_type: bytes, body: bytes = b"") -> bytes:
+		return struct.pack(">I", len(body)) + chunk_type + body + struct.pack(">I", zlib.crc32(chunk_type + body))
+
+	icon = b"\x89PNG\r\n\x1a\n"
+	icon += png_chunk(b"IHDR", struct.pack(">IIBBBBB", 256, 256, 8, 6, 0, 0, 0))
+	icon += png_chunk(b"IDAT", zlib.compress((b"\x00" + b"\x00" * 256 * 4) * 256))
+	icon += png_chunk(b"IEND")
+	return icon
 
 
 @pytest.mark.parametrize(
@@ -955,6 +968,32 @@ def test_package_info() -> None:
 	assert "package_filename: opsi-client-agent_4.3.9.2-2.opsi" in stdout
 	assert "product_id: opsi-client-agent" in stdout
 	assert "product_version: 4.3.9.2" in stdout
+
+
+def test_package_info_includes_product_icon(tmp_path: Path, test_product_source: Path) -> None:
+	icon_data = create_test_product_icon()
+	(test_product_source / "OPSI" / "icon.png").write_bytes(icon_data)
+	package_archive = OpsiPackage().create_package_archive(test_product_source, destination=tmp_path)
+
+	exit_code, stdout, _stderr = run_cli(["package", "info", str(package_archive)])
+	assert exit_code == 0
+
+	icon = OpsiPackage(package_archive).product_icons[0]
+	assert "product_icon_exists: true" in stdout
+	assert "product_icon_variant: default" in stdout
+	assert "product_icon_media_type: image/png" in stdout
+	assert "product_icon_width: 256" in stdout
+	assert "product_icon_height: 256" in stdout
+	assert f"product_icon_size: {len(icon_data)}" in stdout
+	assert icon.hash is not None and icon.hash in stdout
+
+
+def test_package_info_without_product_icon(tmp_path: Path, test_product_source: Path) -> None:
+	package_archive = OpsiPackage().create_package_archive(test_product_source, destination=tmp_path)
+
+	exit_code, stdout, _stderr = run_cli(["package", "info", str(package_archive)])
+	assert exit_code == 0
+	assert "product_icon_exists: false" in stdout
 
 
 @pytest.mark.opsi_service

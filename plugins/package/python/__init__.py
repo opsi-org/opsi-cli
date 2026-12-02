@@ -250,6 +250,7 @@ def info(packages: list[str]) -> None:
 		# path_to_opsipackage maps package paths to OpsiPackage objects (metadata)
 		path_to_opsipackage = map_and_sort_packages(local_packages)
 		for package, op in path_to_opsipackage.items():
+			product_icon = next(iter(op.product_icons), None)
 			data.append(
 				{
 					"package_path": str(package.resolve()),
@@ -260,12 +261,19 @@ def info(packages: list[str]) -> None:
 					"product_name": op.product.name,
 					"product_description": op.product.description,
 					"product_advice": op.product.advice,
+					"product_icon_exists": product_icon is not None,
+					"product_icon_variant": product_icon.variant if product_icon else None,
+					"product_icon_media_type": product_icon.mediaType if product_icon else None,
+					"product_icon_width": product_icon.width if product_icon else None,
+					"product_icon_height": product_icon.height if product_icon else None,
+					"product_icon_size": product_icon.size if product_icon else None,
+					"product_icon_hash": product_icon.hash if product_icon else None,
 				}
 			)
 
 	write_output(
 		data=data,
-		metadata=COMMAND_METADATA.get("info"),
+		metadata=COMMAND_METADATA.get("package_info"),
 		default_output_format=OutputFormat.KEY_VALUE,
 	)
 
