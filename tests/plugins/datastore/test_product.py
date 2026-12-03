@@ -54,15 +54,9 @@ def _unlock_products_with_cli(filter: list[str], expected_output: list[str] | No
 # verify the given locked status (e.g. is product.locked = True or False?)
 def _verify_lock_status(admin_service_client: ServiceClient, is_locked: bool, product_id: str | None = None) -> None:
 	products = admin_service_client.productOnDepot_getObjects(productId=product_id or [])  # ty: ignore[missing-attribute]
+	assert products, f"No products found on depot for productId={product_id or '*'}"
 	for prod in products:
 		assert prod.locked is is_locked
-
-
-# install broken package -> failed installation
-def _lock_products_by_installing_broken_package() -> None:
-	package_name = "gimp2_broken_1.0-1.opsi"
-	broken_package = Path(f"tests/test_data/plugins/package/{package_name}")
-	run_cli(["package", "install", str(broken_package)])
 
 
 # =========
@@ -105,8 +99,16 @@ class TestProductUnlock:
 	@staticmethod
 	@pytest.mark.opsi_service
 	def test_unlock_after_failed_installation(admin_service_client: ServiceClient) -> None:
-		with tmp_product(admin_service_client, PRODUCT_ID_1), tmp_product(admin_service_client, PRODUCT_ID_2):
-			_lock_products_by_installing_broken_package()
+		with tmp_product(admin_service_client, "gimp2"):
+			package_dir = Path("tests/test_data/plugins/package")
+			exit_code, _stdout, stderr = run_cli(["package", "install", str(package_dir / "gimp2_1.0-1.opsi")])
+			assert exit_code == 0, stderr
+			_verify_lock_status(admin_service_client, is_locked=False, product_id="gimp2")
+
+			# Fail a reinstall of an existing product, not a first installation.
+			exit_code, _stdout, stderr = run_cli(["package", "install", str(package_dir / "gimp2_broken_1.0-1.opsi")])
+			assert exit_code != 0
+			assert "Failed to execute package script 'preinst'" in stderr
 			_verify_lock_status(
 				admin_service_client,
 				is_locked=True,
