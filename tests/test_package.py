@@ -754,10 +754,10 @@ def test_package_installation_product_lock(admin_service_client: ServiceClient) 
 
 	exitcode, _, stderr = run_cli(["package", "install", str(working_package)])
 	assert exitcode == 0, stderr
-	products = admin_service_client.productOnDepot_getObjects(productId="gimp2")  # ty: ignore[missing-attribute]
+	products = admin_service_client.jsonrpc("productOnDepot_getObjects", [[], {"productId": "gimp2"}])
 	assert len(products) == 1
 	products[0].locked = True
-	admin_service_client.productOnDepot_updateObjects(products)  # ty: ignore[missing-attribute]
+	admin_service_client.jsonrpc("productOnDepot_updateObjects", [products])
 
 	# try to install working package, should fail due to locked product
 	exitcode, _, stderr = run_cli(["package", "install", str(working_package)])
