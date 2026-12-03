@@ -474,18 +474,18 @@ def test_package_install_and_uninstall(admin_service_client: ServiceClient) -> N
 		_stderr = re.sub(r"\s+", " ", re.sub(r"[\n│]", "", _stderr))
 		assert "Dependent package 'testdependency5' not installed" in _stderr
 
-		# Test with unfullfilled package dependency, this will lock the product 'testdependency4'.
+		# Force past any lock retained by the previous failure to test dependency validation.
 		exit_code, _stdout, _stderr = run_cli(
 			[
 				"package",
 				"install",
 				str(TEST_DATA_PATH / "testdependency4_1.0-5.opsi"),
 				str(TEST_DATA_PATH / "testdependency5_1.2-2.opsi"),
+				"--force",
 			]
 		)
 		assert exit_code != 0
-		print(_stderr)
-		assert "Locked products found" in _stderr
+		assert_error_contains(_stderr, ("Unfulfilled package dependency", "testdependency5", "available version: 1.2-2"))
 
 		if Path("/var/lib/opsi/repository").exists():  # we are probably running on the opsi-server itself (not just on same docker host)
 			# Verify files exist after failed install
@@ -499,7 +499,15 @@ def test_package_install_and_uninstall(admin_service_client: ServiceClient) -> N
 			]:
 				assert (Path("/var/lib/opsi/repository") / file).exists()
 
-		# Test with correct dependency version
+		# Lock the installed dependency explicitly; failed installs need not leave a lock.
+		locked_products = admin_service_client.productOnDepot_getObjects(  # ty: ignore[missing-attribute]
+			productId="testdependency5", depotId=configserver_id
+		)
+		assert len(locked_products) == 1
+		locked_products[0].locked = True
+		admin_service_client.productOnDepot_updateObjects(locked_products)  # ty: ignore[missing-attribute]
+
+		# Test with correct dependency version and a locked product
 		exit_code, _, _stderr = run_cli(
 			[
 				"package",
@@ -741,17 +749,20 @@ def test_package_installation_new_id() -> None:
 
 
 @pytest.mark.opsi_service
-def test_package_installation_product_lock() -> None:
-	broken_package = Path("tests/test_data/plugins/package/gimp2_broken_1.0-1.opsi")
+def test_package_installation_product_lock(admin_service_client: ServiceClient) -> None:
 	working_package = Path("tests/test_data/plugins/package/gimp2_1.0-1.opsi")
 
-	# install broken package to lock the product
-	exitcode, _, _ = run_cli(["package", "install", str(broken_package)])
-	assert exitcode != 0
+	exitcode, _, stderr = run_cli(["package", "install", str(working_package)])
+	assert exitcode == 0, stderr
+	products = admin_service_client.productOnDepot_getObjects(productId="gimp2")  # ty: ignore[missing-attribute]
+	assert len(products) == 1
+	products[0].locked = True
+	admin_service_client.productOnDepot_updateObjects(products)  # ty: ignore[missing-attribute]
 
 	# try to install working package, should fail due to locked product
-	exitcode, _, _ = run_cli(["package", "install", str(working_package)])
+	exitcode, _, stderr = run_cli(["package", "install", str(working_package)])
 	assert exitcode != 0
+	assert "Locked products found" in stderr
 
 	# install product under new name
 	exitcode, _, _ = run_cli(["package", "install", str(working_package), "--new-product-id", "gimp2_new"])
