@@ -10,15 +10,20 @@ test_client_action
 import contextlib
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from typing import Any, Literal
 from unittest.mock import MagicMock, call, patch
 
 import pytest
+from click.testing import CliRunner
 from opsi.opsi.service.client import ServiceClient
 from opsi.opsi.service.model.object import NetbootProduct, ProductOnClient
 
+from plugins.client_action.python import wakeup
 from plugins.client_action.python.client_action_worker import ClientActionArgs, ClientActionWorker, NoClientsSelected
+from plugins.client_action.python.host_control_worker import ConcurrentWakeupMessagebusConnection, HostControlWorker
 from plugins.client_action.python.set_action_request_worker import SetActionRequestWorker
 
 from .utils import run_cli, tmp_client, tmp_host_group, tmp_product, tmp_product_group
@@ -747,6 +752,149 @@ def test_trigger_event(admin_service_client: ServiceClient) -> None:
 		cmd = ["client-action", "--clients", CLIENT1, "trigger-event", "--wakeup", "--wakeup-timeout", "0.5"]
 		exit_code, _stdout, _stderr = run_cli(cmd)
 		assert exit_code == 1  # No way to actually trigger an event or wake up a client
+
+
+@pytest.mark.parametrize("timeout_args", [[], ["--wakeup-timeout", "0"], ["--wakeup-timeout", "-1"], ["--wakeup-timeout", "nan"]])
+def test_wakeup_concurrency_requires_positive_finite_timeout(timeout_args: list[str]) -> None:
+	result = CliRunner().invoke(wakeup, ["--max-concurrent", "2", *timeout_args])
+	assert result.exit_code == 2
+	assert "requires a positive, finite --wakeup-timeout" in result.output
+
+
+def test_wakeup_passes_concurrency_options_to_worker() -> None:
+	with patch("plugins.client_action.python.HostControlWorker") as worker:
+		result = CliRunner().invoke(wakeup, ["--max-concurrent", "2", "--wakeup-timeout", "30"])
+	assert result.exit_code == 0
+	worker.return_value.wakeup_clients.assert_called_once_with(30.0, 2)
+
+
+def test_wakeup_rejects_negative_concurrency() -> None:
+	result = CliRunner().invoke(wakeup, ["--max-concurrent", "-1"])
+	assert result.exit_code == 2
+	assert "not in the range" in result.output
+
+
+def test_concurrent_wakeup_starts_next_client_when_one_connects() -> None:
+	service = MagicMock()
+	first_batch = Event()
+	second_batch = Event()
+	batches: list[set[str]] = []
+	with patch("opsicli.messagebus.get_service_connection", return_value=service):
+		connection = ConcurrentWakeupMessagebusConnection()
+
+	def jsonrpc(method: str, params: list | None = None) -> Any:
+		if method == "host_getMessagebusConnectedIds":
+			return []
+		assert method == "hostControl_start" and params
+		batch = params[0]
+		batches.append(batch)
+		if len(batches) == 1:
+			first_batch.set()
+		else:
+			second_batch.set()
+		return {host: {"result": "sent", "error": None} for host in batch}
+
+	service.jsonrpc.side_effect = jsonrpc
+	with (
+		patch.object(connection, "connection", return_value=contextlib.nullcontext(connection)),
+		patch.object(connection, "subscribe_to_channel"),
+		ThreadPoolExecutor(max_workers=1) as executor,
+	):
+		future = executor.submit(connection.wakeup_hosts, {CLIENT1, CLIENT2, CLIENT3}, 2, 2.0)
+		assert first_batch.wait(1)
+		assert batches == [{CLIENT1, CLIENT2}]
+		connection._on_event(MagicMock(event="host_connected", data={"host": {"id": CLIENT1}}))
+		assert second_batch.wait(1)
+		assert batches == [{CLIENT1, CLIENT2}, {CLIENT3}]
+		connection._on_event(MagicMock(event="host_connected", data={"host": {"id": CLIENT2}}))
+		connection._on_event(MagicMock(event="host_connected", data={"host": {"id": CLIENT3}}))
+		succeeded, failed = future.result(timeout=1)
+
+	assert set(succeeded) == {CLIENT1, CLIENT2, CLIENT3}
+	assert failed == {}
+
+
+def test_concurrent_wakeup_releases_failed_and_timed_out_slots() -> None:
+	service = MagicMock()
+	client4 = "pytest-client4.test.tld"
+	with patch("opsicli.messagebus.get_service_connection", return_value=service):
+		connection = ConcurrentWakeupMessagebusConnection()
+
+	def jsonrpc(method: str, params: list | None = None) -> Any:
+		if method == "host_getMessagebusConnectedIds":
+			return [CLIENT3]
+		assert method == "hostControl_start" and params
+		host = next(iter(params[0]))
+		if host == CLIENT1:
+			return {host: {"error": "Wakeup failed"}}
+		if host == client4:
+			connection._on_event(MagicMock(event="host_connected", data={"host": {"id": host}}))
+		return {host: {"result": "sent", "error": None}}
+
+	service.jsonrpc.side_effect = jsonrpc
+	with (
+		patch.object(connection, "connection", return_value=contextlib.nullcontext(connection)),
+		patch.object(connection, "subscribe_to_channel"),
+	):
+		succeeded, failed = connection.wakeup_hosts({CLIENT1, CLIENT2, CLIENT3, client4}, 1, 0.02)
+
+	assert succeeded == {CLIENT3: None, client4: None}
+	assert failed == {CLIENT1: "Wakeup failed", CLIENT2: "Host did not connect in time"}
+	assert service.jsonrpc.call_args_list == [
+		call("host_getMessagebusConnectedIds"),
+		call("hostControl_start", [{CLIENT1}]),
+		call("hostControl_start", [{CLIENT2}]),
+		call("hostControl_start", [{client4}]),
+	]
+
+
+def test_concurrent_wakeup_reports_missing_rpc_results() -> None:
+	service = MagicMock()
+	service.jsonrpc.side_effect = [[], {}]
+	with patch("opsicli.messagebus.get_service_connection", return_value=service):
+		connection = ConcurrentWakeupMessagebusConnection()
+	with (
+		patch.object(connection, "connection", return_value=contextlib.nullcontext(connection)),
+		patch.object(connection, "subscribe_to_channel"),
+	):
+		succeeded, failed = connection.wakeup_hosts({CLIENT1}, 1, 1)
+
+	assert succeeded == {}
+	assert failed == {CLIENT1: "No wakeup result returned"}
+
+
+def test_concurrent_wakeup_reports_connection_after_timeout() -> None:
+	service = MagicMock()
+	now = 0.0
+	with patch("opsicli.messagebus.get_service_connection", return_value=service):
+		connection = ConcurrentWakeupMessagebusConnection()
+
+	def jsonrpc(method: str, params: list | None = None) -> Any:
+		nonlocal now
+		if method == "host_getMessagebusConnectedIds":
+			return []
+		now = 2.0
+		connection._on_event(MagicMock(event="host_connected", data={"host": {"id": CLIENT1}}))
+		return {CLIENT1: {"result": "sent", "error": None}}
+
+	service.jsonrpc.side_effect = jsonrpc
+	with (
+		patch("plugins.client_action.python.host_control_worker.monotonic", side_effect=lambda: now),
+		patch.object(connection, "connection", return_value=contextlib.nullcontext(connection)),
+		patch.object(connection, "subscribe_to_channel"),
+	):
+		succeeded, failed = connection.wakeup_hosts({CLIENT1}, 1, 1)
+
+	assert succeeded == {}
+	assert failed == {CLIENT1: "Host did not connect in time"}
+
+
+def test_wakeup_without_concurrency_preserves_existing_behavior() -> None:
+	worker = HostControlWorker.__new__(HostControlWorker)
+	worker.clients = {CLIENT1}
+	with patch.object(worker, "_wakeup_clients", return_value=({CLIENT1: None}, {})) as wakeup_clients:
+		worker.wakeup_clients()
+	wakeup_clients.assert_called_once_with({CLIENT1}, wakeup_timeout=0)
 
 
 @pytest.mark.parametrize(

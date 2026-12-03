@@ -9,6 +9,7 @@ opsi-cli basic command line interface for opsi
 client-action plugin
 """
 
+import math
 import sys
 from pathlib import Path
 
@@ -326,16 +327,28 @@ def reboot(ctx: click.Context) -> None:
 @click.pass_context
 @click.option(
 	"--wakeup-timeout",
-	help="Number of seconds to wait for client to wake up (0 = do not wait)",
+	help="Seconds to wait for clients to wake up (0 = do not wait). Per client when --max-concurrent is set.",
 	type=float,
 	default=0.0,
 )
+@click.option(
+	"--max-concurrent",
+	help=(
+		"Maximum clients waiting to connect at once (0 = unlimited). "
+		"A slot is freed on connection, failure or timeout. Requires a positive --wakeup-timeout."
+	),
+	type=click.IntRange(min=0),
+	default=0,
+	show_default=True,
+)
 @dry_run_capable
-def wakeup(ctx: click.Context, wakeup_timeout: float) -> None:
+def wakeup(ctx: click.Context, wakeup_timeout: float, max_concurrent: int) -> None:
 	"""
 	opsi-cli client-action wake up clients
 	"""
-	HostControlWorker(ctx.obj).wakeup_clients(wakeup_timeout)
+	if max_concurrent and (not math.isfinite(wakeup_timeout) or wakeup_timeout <= 0):
+		raise click.UsageError("--max-concurrent requires a positive, finite --wakeup-timeout")
+	HostControlWorker(ctx.obj).wakeup_clients(wakeup_timeout, max_concurrent)
 
 
 @cli.command(name="process-actions", short_help="Process action requests for selected clients")

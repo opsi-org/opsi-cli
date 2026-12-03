@@ -9,7 +9,12 @@ opsi-cli basic command line interface for opsi
 trigger_event_worker
 """
 
-from threading import Event
+from __future__ import annotations
+
+from math import isfinite
+from threading import Condition, Event
+from time import monotonic
+from typing import TYPE_CHECKING
 
 from opsi.logging import get_logger
 from opsi.opsi.messagebus import EventMessage
@@ -20,6 +25,9 @@ from opsicli.messagebus import MessagebusConnection
 from opsicli.utils import evaluate_rpc_dict_result
 
 from .client_action_worker import ClientActionArgs, ClientActionWorker
+
+if TYPE_CHECKING:
+	from opsi.opsi.service.client import Messagebus
 
 logger = get_logger("opsicli")
 
@@ -68,6 +76,124 @@ class WaitForHostsMessagebusConnection(MessagebusConnection):
 		finally:
 			self.waiting_for_hosts = set()
 			self.hosts_found_event.clear()
+
+		return succeeded, failed
+
+
+class ConcurrentWakeupMessagebusConnection(MessagebusConnection):
+	"""Wake clients while limiting the number waiting to connect."""
+
+	def __init__(self) -> None:
+		super().__init__()
+		self.condition = Condition()
+		self.hosts: set[str] = set()
+		self.connected_hosts: dict[str, float] = {}
+
+	def _on_event(self, message: EventMessage) -> None:
+		if message.event == "host_connected":
+			with self.condition:
+				host_id = message.data["host"]["id"]
+				if host_id in self.hosts:
+					self.connected_hosts.setdefault(host_id, monotonic())
+					self.condition.notify_all()
+
+	def messagebus_connection_closed(self, messagebus: Messagebus) -> None:
+		super().messagebus_connection_closed(messagebus)
+		with self.condition:
+			self.condition.notify_all()
+
+	def wakeup_hosts(self, hosts: set[str], max_concurrent: int, timeout: float) -> tuple[dict[str, str | None], dict[str, str | None]]:
+		"""
+		Wake hosts and wait for each to connect or time out.
+
+		At most `max_concurrent` hosts are waited for at the same time.
+		The timeout starts when a host is woken up, not when the method is called.
+		A host that is already connected to the messagebus counts as successful without being woken up.
+
+		Parameters
+		----------
+		hosts : set[str]
+			The IDs of the hosts to wake up.
+
+		max_concurrent : int
+			Maximum number of hosts waiting to connect at once. Must be positive.
+
+		timeout : float
+			Seconds to wait for each host to connect. Must be positive and finite.
+
+		Returns
+		-------
+		tuple[dict[str, str | None], dict[str, str | None]] : The succeeded hosts and the failed hosts with an error message.
+
+		Raises
+		------
+		ValueError
+			If `max_concurrent` or `timeout` is not positive or the timeout is not finite.
+
+		ConnectionError
+			If the messagebus connection is closed while waiting.
+		"""
+		if max_concurrent <= 0 or not isfinite(timeout) or timeout <= 0:
+			raise ValueError("A positive max_concurrent and a positive, finite timeout are required")
+		# pending: not woken yet, active: woken and waiting, mapped to the deadline (monotonic time)
+		pending = hosts.copy()
+		active: dict[str, float] = {}
+		succeeded: dict[str, str | None] = {}
+		failed: dict[str, str | None] = {}
+
+		with self.condition:
+			self.hosts = hosts.copy()
+			self.connected_hosts.clear()
+		with self.connection():
+			self.subscribe_to_channel("event:host_connected")
+			connected = self.service_client.jsonrpc("host_getMessagebusConnectedIds")
+			with self.condition:
+				for host_id in hosts.intersection(connected):
+					self.connected_hosts.setdefault(host_id, monotonic())
+
+			while pending or active:
+				with self.condition:
+					if self.connection_closed_event.is_set():
+						raise ConnectionError("Messagebus connection closed while waiting for clients")
+
+					# Hosts that were already connected do not need a wakeup
+					for host_id in pending & self.connected_hosts.keys():
+						pending.discard(host_id)
+						succeeded[host_id] = None
+
+					# Release the slot of every active host that connected in time or ran into its deadline
+					now = monotonic()
+					for host_id, deadline in list(active.items()):
+						if host_id in self.connected_hosts and self.connected_hosts[host_id] <= deadline:
+							del active[host_id]
+							succeeded[host_id] = None
+						elif deadline <= now:
+							del active[host_id]
+							failed[host_id] = "Host did not connect in time"
+
+					# Fill the free slots with the next pending hosts
+					batch = set(sorted(pending)[: max_concurrent - len(active)])
+					pending.difference_update(batch)
+					active.update({host_id: now + timeout for host_id in batch})
+					if not batch:
+						# Sleep until a host connects (notify) or the earliest deadline is reached
+						if active:
+							self.condition.wait(max(0, min(active.values()) - monotonic()))
+						continue
+
+				# Sent outside the lock so that incoming events are not blocked during the RPC.
+				# A connection event arriving in the meantime is evaluated in the next loop pass.
+
+				logger.notice("Waking up clients %s", batch)
+				result = self.service_client.jsonrpc("hostControl_start", [batch])
+				sent, errors = evaluate_rpc_dict_result(result, log_success=False)
+				for host_id in batch:
+					if host_id in errors:
+						active.pop(host_id, None)
+						failed[host_id] = errors[host_id]
+					elif host_id not in sent:
+						active.pop(host_id, None)
+						failed[host_id] = "No wakeup result returned"
 
 		return succeeded, failed
 
@@ -195,7 +321,11 @@ class HostControlWorker(ClientActionWorker):
 		err = "\n".join(f"{client}: {error}" for client, error in failed.items())
 		raise RuntimeError(f"Failed to reboot {len(failed)} of {client_count} clients:\n{err}")
 
-	def wakeup_clients(self, wakeup_timeout: float = 0) -> None:
+	def wakeup_clients(self, wakeup_timeout: float = 0, max_concurrent: int = 0) -> None:
+		if max_concurrent < 0:
+			raise ValueError("max_concurrent must be non-negative")
+		if max_concurrent and (not isfinite(wakeup_timeout) or wakeup_timeout <= 0):
+			raise ValueError("A positive, finite wakeup_timeout is required when max_concurrent is set")
 		if not self.clients:
 			return
 
@@ -206,7 +336,10 @@ class HostControlWorker(ClientActionWorker):
 			console_print(f"Wakeup skipped: would wake {client_count} clients.", output_type=OutputType.WARNING_MESSAGE)
 			return
 
-		failed = self._wakeup_clients(self.clients, wakeup_timeout=wakeup_timeout)[1]
+		if max_concurrent:
+			failed = ConcurrentWakeupMessagebusConnection().wakeup_hosts(self.clients, max_concurrent, wakeup_timeout)[1]
+		else:
+			failed = self._wakeup_clients(self.clients, wakeup_timeout=wakeup_timeout)[1]
 
 		if not failed:
 			msg = f"Successfully woke {client_count} clients"
