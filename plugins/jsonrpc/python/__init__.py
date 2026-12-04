@@ -102,7 +102,7 @@ def complete_params(ctx: click.Context, param: click.Parameter, incomplete: str)
 @cli.command(short_help="Execute JSONRPC")
 @click.argument("method", type=str, shell_complete=complete_methods)
 @click.argument("params", type=str, nargs=-1, shell_complete=complete_params)
-@click.option("--timeout", type=float, help="Timeout in seconds")
+@click.option("--timeout", type=float, help="Read timeout in seconds for the requested RPC, excluding connection setup")
 def execute(method: str, params: list[str] | None = None, timeout: float | None = None) -> None:
 	"""
 	opsi-cli jsonrpc execute subcommand.

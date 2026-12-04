@@ -100,13 +100,8 @@ class OpsiCLI(BaseGroup):
 				logger.debug(err, exc_info=True)
 			logger.error(err, exc_info=exc_info)
 
-			additional_info = ""
-			if issubclass(exc_type, OpsiServiceConnectionError) and not config.service:
-				additional_info = "\nNo config service configured, use [bold cyan]opsi-cli config service add[/bold cyan]"
-
 			if not isinstance(err, ClickException):
 				err = ClickException(str(err))
-			err.message += additional_info  # ty: ignore[invalid-assignment]
 
 			if COMPLETION_MODE:
 				# rich / get_console is not available in completion mode

@@ -12,7 +12,13 @@ opsi service
 from functools import lru_cache
 from urllib.parse import urlparse
 
-from opsi.exception import OpsiServiceAuthenticationError, OpsiServicePermissionError, OpsiServiceVerificationError
+from opsi.exception import (
+	OpsiServiceAuthenticationError,
+	OpsiServiceConnectionError,
+	OpsiServicePermissionError,
+	OpsiServiceTimeoutError,
+	OpsiServiceVerificationError,
+)
 from opsi.logging import get_logger
 from opsi.opsi.service.client import ServiceClient, ServiceConnectionListener, get_service_client
 from opsi.opsi.service.model.object import OpsiDepotserver
@@ -131,7 +137,11 @@ def get_service_connection(verify: str | None = None, attempt: int = 1) -> Servi
 		jsonrpc_create_objects=True,
 		auto_connect=False,
 		verify=verify,
+		connect_timeout=30,
 	)
+
+	if not new_service_client.addresses:
+		raise OpsiServiceConnectionError("Service address undefined. No config service configured, use opsi-cli config service add")
 
 	new_service_client.register_connection_listener(OpsiCliConnectionListener())
 	try:
@@ -148,6 +158,14 @@ def get_service_connection(verify: str | None = None, attempt: int = 1) -> Servi
 			raise OpsiServiceVerificationError(
 				f"{err}. Please check or remove the certificate file '{new_service_client.ca_cert_file}'"
 			) from err
+		raise
+	except OpsiServiceConnectionError as err:
+		if (
+			not config.service
+			and not isinstance(err, OpsiServiceTimeoutError)
+			and ServiceClient.is_local_address(new_service_client.base_url)
+		):
+			raise OpsiServiceConnectionError(f"{err}\nNo config service configured, use opsi-cli config service add") from err
 		raise
 
 	service_client = new_service_client
