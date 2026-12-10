@@ -6,7 +6,7 @@ stages:
   - package
   - test_package
 
-pytest-darwin:
+pytest-macos:
   stage: test_python
   tags:
     - macos
@@ -17,14 +17,14 @@ pytest-darwin:
     - export UV_PYTHON_PREFERENCE="only-managed"
     - uv self update
     - uv sync --frozen
-    - uv run pytest --tb=short -x -o junit_family=xunit2 --junitxml=testreport_darwin.xml --cov-append --cov opsicli --cov plugins --cov-report term --cov-report xml -v tests
-    - mv .coverage coverage_darwin
+    - uv run pytest --tb=short -x -o junit_family=xunit2 --junitxml=testreport_macos.xml --cov-append --cov opsicli --cov plugins --cov-report term --cov-report xml -v tests
+    - mv .coverage coverage_macos
   artifacts:
-    name: "opsi-cli_test_darwin"
+    name: "opsi-cli_test_macos"
     paths:
       - coverage.xml
-      - testreport_darwin.xml
-      - coverage_darwin
+      - testreport_macos.xml
+      - coverage_macos
     expire_in: 3 days
 
 pytest-windows:
@@ -111,7 +111,7 @@ lint-pytest:
     # We want to combine test coverage from all test jobs
     - job: pytest-windows
       artifacts: true
-    - job: pytest-darwin
+    - job: pytest-macos
       artifacts: true
     - job: pytest-linux
       artifacts: true
@@ -251,6 +251,7 @@ macos-arm64-pyinstaller:
     - macos
     - arm64
   script:
+    - curl -LsSf https://astral.sh/uv/install.sh | sh
     - export LC_ALL=en_US.UTF-8
     - export UV_PYTHON="3.14-aarch64"
     - export UV_PYTHON_PREFERENCE="only-managed"
