@@ -1,4 +1,4 @@
-image: docker.uib.gmbh/opsi/dev/pybuilder:deb9
+image: docker.uib.gmbh/opsi/dev/opsi-builder:deb9
 
 stages:
   - test_python
@@ -9,7 +9,8 @@ stages:
 pytest-darwin:
   stage: test_python
   tags:
-    - catalina-x64
+    - macos
+    - x64
   script:
     - export ZIPLAUNCHER_CLEAN_TMP=true
     - export UV_PYTHON="3.14-x86_64"
@@ -29,7 +30,8 @@ pytest-darwin:
 pytest-windows:
   stage: test_python
   tags:
-    - win10-x64
+    - windows
+    - x64
   script:
     - $Env:UV_PYTHON_INSTALL_DIR = "c:\\uv\\python"
     - $Env:UV_CACHE_DIR = "c:\\uv\\cache"
@@ -50,7 +52,8 @@ pytest-windows:
 pytest-linux:
   stage: test_python
   tags:
-    - docker-x64
+    - docker
+    - x64
   services:
     - name: mysql:8.0
       command:
@@ -102,7 +105,8 @@ pytest-linux:
 lint-pytest:
   stage: test_python
   tags:
-    - docker-x64
+    - docker
+    - x64
   needs:
     # We want to combine test coverage from all test jobs
     - job: pytest-windows
@@ -138,7 +142,8 @@ lint-pytest:
 linux-x64-pyinstaller:
   stage: build
   tags:
-    - docker-x64
+    - docker
+    - x64
   script:
     - export LC_ALL=C.UTF-8
     - curl -sS "${OPSIDEVTOOLS_INSTALLER_URL_LINUX_X64}" | sh
@@ -169,7 +174,8 @@ linux-x64-pyinstaller:
 linux-arm64-pyinstaller:
   stage: build
   tags:
-    - docker-arm64
+    - docker
+    - arm64
   script:
     - export LC_ALL=C.UTF-8
     - curl -sS "${OPSIDEVTOOLS_INSTALLER_URL_LINUX_ARM64}" | sh
@@ -199,7 +205,8 @@ linux-arm64-pyinstaller:
 macos-x64-pyinstaller:
   stage: build
   tags:
-    - catalina-x64
+    - macos
+    - x64
   script:
     - export LC_ALL=en_US.UTF-8
     - export UV_PYTHON="3.14-x86_64"
@@ -238,10 +245,54 @@ macos-x64-pyinstaller:
     paths:
       - CLIENT_DATA/opsi-cli-macos-x64
 
+macos-arm64-pyinstaller:
+  stage: build
+  tags:
+    - macos
+    - arm64
+  script:
+    - export LC_ALL=en_US.UTF-8
+    - export UV_PYTHON="3.14-aarch64"
+    - export UV_PYTHON_PREFERENCE="only-managed"
+    - uv self update
+    - uv sync --frozen
+    - curl -sS "${OPSIDEVTOOLS_INSTALLER_URL_MACOS_ARM64}" | sh
+    - opsi-dev-cli binary pull ziplaunch
+    - uv run opsi-dev-cli -l info pyinstaller build
+    #- opsi-dev-cli -l info apple sign dist/opsicli
+
+    - version=$(./dist/opsicli/opsi-cli --version | cut -d ' ' -f3)
+    - mkdir ziplaunch-build
+    - opsi-dev-cli apple create-app --identifier org.opsi.opsi-cli --executable-name opsi-cli --version $version ziplaunch-build opsi-cli
+    - cp ./ziplaunch_data/macos-start.sh ziplaunch-build/opsi-cli.app/Contents/MacOS/opsi-cli
+    - chmod +x ziplaunch-build/opsi-cli.app/Contents/MacOS/opsi-cli
+    - mv dist/opsicli ziplaunch-build/opsi-cli.app/Contents/Resources/
+    - ziplaunch-build/opsi-cli.app/Contents/Resources/opsicli/opsi-cli --version
+    #- opsi-dev-cli -l info apple sign-and-notarize --print-log ziplaunch-build/opsi-cli.app
+    #- ziplaunch-build/opsi-cli.app/Contents/Resources/opsicli/opsi-cli --version
+
+    - ./ziplaunch/ziplaunch ziplaunch-build ./ziplaunch_data/ziplaunch.ini opsi-cli
+    #- ./opsi-cli --version  # is unsigned, will not be allowed to run
+    - opsi-dev-cli -l info apple sign-and-notarize --macho-fix --print-log opsi-cli
+
+    - ./opsi-cli --version
+    - ./opsi-cli --non-interactive plugin new cicdtest --version=1.0
+    - sed -i '' 's/import rich_click as click/import rich_click as click; import flask/' cicdtest/python/__init__.py
+    - ./opsi-cli -l 7 plugin add cicdtest
+    - time ./opsi-cli --help
+    - mv ./opsi-cli CLIENT_DATA/opsi-cli-macos-arm64
+    - '[ "$CI_COMMIT_TAG" = "" ] && opsi-dev-cli -l info binary push CLIENT_DATA/opsi-cli-macos-arm64 --prerelease="$CI_JOB_ID"'
+    - '[ "$CI_COMMIT_TAG" = "" ] || opsi-dev-cli -l info binary push CLIENT_DATA/opsi-cli-macos-arm64'
+  artifacts:
+    name: opsi-cli-macos-arm64
+    paths:
+      - CLIENT_DATA/opsi-cli-macos-arm64
+
 windows-x64-pyinstaller:
   stage: build
   tags:
-    - win10-x64
+    - windows
+    - x64
   script:
     # Build python environment
     - $Env:UV_PYTHON_INSTALL_DIR = "c:\\uv\\python"
@@ -274,19 +325,20 @@ windows-x64-pyinstaller:
     # Virus check opsi-cli binary and ziplauncher
     - opsi-dev-cli -l info --output-format summary virustotal check dist\opsicli\opsi-cli.exe --allow-detections=10
     - opsi-dev-cli -l info --output-format summary virustotal check opsi-cli.exe --allow-detections=10
-    - move opsi-cli.exe CLIENT_DATA\opsi-cli-windows-x86_64.exe
+    - move opsi-cli.exe CLIENT_DATA\opsi-cli-windows-x64.exe
     # Upload and archive opsi-cli binary
-    - if (! $CI_COMMIT_TAG) {opsi-dev-cli -l info binary push CLIENT_DATA\opsi-cli-windows-x86_64.exe --prerelease="$CI_JOB_ID"}
-    - if ($CI_COMMIT_TAG) {opsi-dev-cli -l info binary push CLIENT_DATA\opsi-cli-windows-x86_64.exe}
+    - if (! $CI_COMMIT_TAG) {opsi-dev-cli -l info binary push CLIENT_DATA\opsi-cli-windows-x64.exe --prerelease="$CI_JOB_ID"}
+    - if ($CI_COMMIT_TAG) {opsi-dev-cli -l info binary push CLIENT_DATA\opsi-cli-windows-x64.exe}
   artifacts:
-    name: opsi-cli-windows-x86_64.exe
+    name: opsi-cli-windows-x64.exe
     paths:
-      - CLIENT_DATA\opsi-cli-windows-x86_64.exe
+      - CLIENT_DATA\opsi-cli-windows-x64.exe
 
 makeopsipackage:
   stage: package
   tags:
-    - docker-x64
+    - docker
+    - x64
   script:
     # Disregard any information from OPSI and write controlfile according to pyproject.toml version and CI_JOB_ID
     - version=$(cat pyproject.toml | grep -e "^version = " | head -n 1 | cut -d \" -f 2)
@@ -315,7 +367,8 @@ makeopsipackage:
 test_all_systems:
   stage: test_package
   tags:
-    - docker-x64
+    - docker
+    - x64
   script:
     - *runtest
   only:
@@ -324,7 +377,8 @@ test_all_systems:
 test_all_systems_manual:
   stage: test_package
   tags:
-    - docker-x64
+    - docker
+    - x64
   script:
     - *runtest
   when: manual
