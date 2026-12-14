@@ -7,6 +7,7 @@
 test_config
 """
 
+import json
 import sys
 import time
 from datetime import UTC, datetime, timedelta
@@ -15,7 +16,6 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-import orjson
 import pytest
 from _pytest.capture import CaptureFixture
 from opsi.logging import use_logging_config
@@ -321,7 +321,7 @@ def test_output_config(output_format: str, startstrings: list[str]) -> None:
 def test_output_config_limit() -> None:
 	exit_code, stdout, _stderr = run_cli(["--output-format", "json", "--limit", "2", "config", "list"])
 	assert exit_code == 0
-	assert len(orjson.loads(stdout)) == 2
+	assert len(json.loads(stdout)) == 2
 
 
 @pytest.mark.parametrize(("input_format", "string", "data"), input_output_testdata[:-1])

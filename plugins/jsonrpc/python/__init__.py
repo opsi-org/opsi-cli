@@ -12,10 +12,10 @@ jsonrpc plugin
 from pathlib import Path
 from typing import Any
 
-import orjson
 import rich_click as click
 from click.shell_completion import CompletionItem
 from opsi.logging import get_logger
+from opsi.serialization import json_decode, json_encode
 
 from opsicli.cache import cache
 from opsicli.cli_helpers import OPSICLIGroup
@@ -115,9 +115,9 @@ def execute(method: str, params: list[str] | None = None, timeout: float | None 
 		params = list(params)
 		for idx, param in enumerate(params):
 			try:
-				params[idx] = orjson.loads(param)
-			except orjson.JSONDecodeError:
-				params[idx] = orjson.loads(f'"{param}"')
+				params[idx] = json_decode(param.encode())
+			except ValueError:
+				params[idx] = json_decode(json_encode(param))
 	else:
 		params = []
 
