@@ -1104,7 +1104,7 @@ wheels = [
 
 [[package]]
 name = "opsi-cli"
-version = "4.3.47.2"
+version = "4.3.47.3"
 source = { editable = "." }
 dependencies = [
     { name = "annotated-types" },
@@ -1151,7 +1151,7 @@ requires-dist = [
     { name = "py-purecrypt", specifier = ">=0.1" },
     { name = "pydantic", specifier = ">=2.5" },
     { name = "pydantic-core", specifier = ">=2.18" },
-    { name = "python-opsi", specifier = ">=4.3.36.3,<4.4" },
+    { name = "python-opsi", specifier = ">=4.3.38.2,<4.4" },
     { name = "rich-click", specifier = ">=1.3" },
     { name = "ruamel-yaml", specifier = ">=0.18" },
     { name = "starlette", specifier = ">=0.38" },
@@ -1580,7 +1580,7 @@ wheels = [
 
 [[package]]
 name = "python-opsi"
-version = "4.3.37.1"
+version = "4.3.38.2"
 source = { registry = "https://pypi.uib.gmbh/simple" }
 dependencies = [
     { name = "aiofiles" },
@@ -1616,9 +1616,9 @@ dependencies = [
     { name = "wmi", marker = "sys_platform == 'win32'" },
     { name = "zstandard" },
 ]
-sdist = { url = "https://pypi.uib.gmbh/packages/python_opsi-4.3.37.1.tar.gz", hash = "sha256:0d200572fcfbb686fd7f425849f29adae93ad0feea0d9ea6b109786ddf0756f9" }
+sdist = { url = "https://pypi.uib.gmbh/packages/python_opsi-4.3.38.2.tar.gz", hash = "sha256:2437f8972fa5235a01862e86d7696f648b5bcd9f0078d09b12ef7a45bc042253" }
 wheels = [
-    { url = "https://pypi.uib.gmbh/packages/python_opsi-4.3.37.1-py3-none-any.whl", hash = "sha256:a8792aebaa1a70bb6805b4d0cecaa307d8a8595860aad2e1238347eb8e3cedaa" },
+    { url = "https://pypi.uib.gmbh/packages/python_opsi-4.3.38.2-py3-none-any.whl", hash = "sha256:fbfd22c30f8bbbccfb8399b4903b47b6188389c4df69925777473c8b3b884ccf" },
 ]
 
 [[package]]
