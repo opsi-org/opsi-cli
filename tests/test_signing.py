@@ -7,8 +7,25 @@
 test_signing
 """
 
-import pytest
+from __future__ import annotations
 
+import datetime
+import os
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+import rich_click as click
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+from opsi.crypt.signing import EKU_OPSI_PACKAGE, get_pending_key_file, load_signing_identity
+
+from plugins.signing.python import _detect_identity, install_cert, request_cert
+
+from .conftest import PLATFORM
 from .utils import run_cli
 
 
@@ -34,3 +51,312 @@ def test_signing_help_does_not_crash(command: list[str]) -> None:
 	exit_code, stdout, _stderr = run_cli(command, service_config=False)
 	assert exit_code == 0
 	assert "GLOBAL OPTIONS" in stdout
+
+
+def test_detect_identity_prefers_sudo_user() -> None:
+	with patch.dict(os.environ, {"SUDO_USER": "alice", "LOGNAME": "root", "USER": "root"}, clear=False):
+		identity, reliable = _detect_identity()
+	assert identity == "alice"
+	assert reliable is True
+
+
+def test_detect_identity_skips_root_env_vars() -> None:
+	with (
+		patch.dict(os.environ, {"SUDO_USER": "root", "LOGNAME": "root", "USER": "root"}, clear=False),
+		patch("plugins.signing.python.os.getlogin", side_effect=OSError),
+		patch("plugins.signing.python.getpass.getuser", return_value="root"),
+		patch("plugins.signing.python.config") as mock_config,
+	):
+		mock_config.username = "adminuser"
+		identity, reliable = _detect_identity()
+	assert identity == "adminuser"
+	assert reliable is False
+
+
+def test_detect_identity_falls_back_to_root_when_nothing_else_available() -> None:
+	with (
+		patch.dict(os.environ, {"SUDO_USER": "root", "LOGNAME": "root", "USER": "root"}, clear=False),
+		patch("plugins.signing.python.os.getlogin", side_effect=OSError),
+		patch("plugins.signing.python.getpass.getuser", return_value="root"),
+		patch("plugins.signing.python.config") as mock_config,
+	):
+		mock_config.username = None
+		identity, reliable = _detect_identity()
+	assert identity == "root"
+	assert reliable is False
+
+
+def _invoke(command: click.Command, **kwargs: Any) -> Any:
+	assert command.callback is not None
+	return command.callback(**kwargs)
+
+
+def _issue_cert_for_csr(csr: x509.CertificateSigningRequest, *, days: int = 365, include_root: bool = False) -> bytes:
+	"""Build a throwaway intermediate (and optionally root) CA and issue a leaf cert for csr's public key."""
+	now = datetime.datetime.now(datetime.UTC)
+	root_key = ec.generate_private_key(ec.SECP384R1())
+	root_subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Test Root CA")])
+	root_cert = (
+		x509.CertificateBuilder()
+		.subject_name(root_subject)
+		.issuer_name(root_subject)
+		.public_key(root_key.public_key())
+		.serial_number(x509.random_serial_number())
+		.not_valid_before(now)
+		.not_valid_after(now + datetime.timedelta(days=3650))
+		.add_extension(x509.BasicConstraints(ca=True, path_length=1), critical=True)
+		.sign(root_key, hashes.SHA384())
+	)
+	intermediate_key = ec.generate_private_key(ec.SECP384R1())
+	intermediate_subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Test Intermediate CA")])
+	intermediate_cert = (
+		x509.CertificateBuilder()
+		.subject_name(intermediate_subject)
+		.issuer_name(root_subject)
+		.public_key(intermediate_key.public_key())
+		.serial_number(x509.random_serial_number())
+		.not_valid_before(now)
+		.not_valid_after(now + datetime.timedelta(days=3650))
+		.add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+		.sign(root_key, hashes.SHA384())
+	)
+	leaf_cert = (
+		x509.CertificateBuilder()
+		.subject_name(csr.subject)
+		.issuer_name(intermediate_subject)
+		.public_key(csr.public_key())
+		.serial_number(x509.random_serial_number())
+		.not_valid_before(now)
+		.not_valid_after(now + datetime.timedelta(days=days))
+		.add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+		.add_extension(
+			x509.KeyUsage(
+				digital_signature=True,
+				content_commitment=False,
+				key_encipherment=False,
+				data_encipherment=False,
+				key_agreement=False,
+				key_cert_sign=False,
+				crl_sign=False,
+				encipher_only=False,
+				decipher_only=False,
+			),
+			critical=True,
+		)
+		.add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CODE_SIGNING, EKU_OPSI_PACKAGE]), critical=False)
+		.sign(intermediate_key, hashes.SHA384())
+	)
+	chain = [leaf_cert, intermediate_cert, *([root_cert] if include_root else [])]
+	return b"".join(cert.public_bytes(serialization.Encoding.PEM) for cert in chain)
+
+
+@pytest.fixture
+def signing_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+	"""
+	get_signing_dir() resolves from $XDG_CONFIG_HOME on Linux/macOS and %APPDATA% on Windows, not
+	an importable name - setting both env vars (instead of monkeypatching
+	plugins.signing.python.get_signing_dir) works for both a direct callback call and a full
+	run_cli() invocation, which may reload the plugin module fresh, on every platform.
+	"""
+	monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+	monkeypatch.setenv("APPDATA", str(tmp_path))
+	return tmp_path / "opsi" / "signing"
+
+
+def test_request_cert_creates_key_and_csr(signing_dir: Path, tmp_path: Path) -> None:
+	csr_file = tmp_path / "request.csr"
+
+	_invoke(request_cert, name="tester", organization="uib", algorithm="ML-DSA-87", out=csr_file, no_passphrase=True, force=False)
+
+	key_file = get_pending_key_file()
+	assert key_file.exists()
+	if PLATFORM != "windows":
+		# Windows has no POSIX permission bits, its access is restricted with an ACL instead
+		assert oct(key_file.stat().st_mode)[-3:] == "600"
+	assert b"-----BEGIN PRIVATE KEY-----" in key_file.read_bytes()
+
+	csr = x509.load_pem_x509_csr(csr_file.read_bytes())
+	assert csr.subject.rfc4514_string() == "O=uib,CN=tester"
+	eku = csr.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
+	assert EKU_OPSI_PACKAGE in eku
+
+
+def test_request_cert_ecdsa_algorithm(signing_dir: Path, tmp_path: Path) -> None:
+	csr_file = tmp_path / "request.csr"
+
+	_invoke(request_cert, name="tester", organization=None, algorithm="ECDSA-SHA384", out=csr_file, no_passphrase=True, force=False)
+
+	csr = x509.load_pem_x509_csr(csr_file.read_bytes())
+	assert isinstance(csr.public_key(), ec.EllipticCurvePublicKey)
+
+
+def test_request_cert_refuses_without_force_when_key_exists(signing_dir: Path, tmp_path: Path) -> None:
+	key_file = get_pending_key_file()
+	key_file.parent.mkdir(parents=True)
+	key_file.write_text("existing", encoding="ascii")
+
+	with pytest.raises(click.ClickException):
+		_invoke(
+			request_cert, name="tester", organization=None, algorithm="ML-DSA-87", out=tmp_path / "out.csr", no_passphrase=True, force=False
+		)
+
+
+def test_request_cert_force_overwrites_existing_key(signing_dir: Path, tmp_path: Path) -> None:
+	key_file = get_pending_key_file()
+	key_file.parent.mkdir(parents=True)
+	key_file.write_text("existing", encoding="ascii")
+
+	_invoke(request_cert, name="tester", organization=None, algorithm="ML-DSA-87", out=tmp_path / "out.csr", no_passphrase=True, force=True)
+
+	assert b"existing" not in key_file.read_bytes()
+
+
+def test_install_cert_requires_pending_key(signing_dir: Path, tmp_path: Path) -> None:
+	other_key = ec.generate_private_key(ec.SECP384R1())
+	other_csr = x509.CertificateSigningRequestBuilder(
+		subject_name=x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "someone-else")])
+	).sign(other_key, hashes.SHA384())
+	cert_file = tmp_path / "issued.pem"
+	cert_file.write_bytes(_issue_cert_for_csr(other_csr))
+
+	with pytest.raises(click.ClickException):
+		_invoke(install_cert, cert_file=cert_file)
+
+
+def test_request_cert_refuses_existing_csr_file_without_force(signing_dir: Path, tmp_path: Path) -> None:
+	csr_file = tmp_path / "request.csr"
+	csr_file.write_text("existing", encoding="ascii")
+
+	with pytest.raises(click.ClickException, match="already exists"):
+		_invoke(request_cert, name="tester", organization=None, algorithm="ML-DSA-87", out=csr_file, no_passphrase=True, force=False)
+
+	assert csr_file.read_text(encoding="ascii") == "existing"
+	assert not get_pending_key_file().exists()
+
+
+def test_request_cert_reports_a_csr_file_that_cannot_be_written(signing_dir: Path, tmp_path: Path) -> None:
+	with pytest.raises(click.ClickException, match="Could not write the CSR"):
+		_invoke(
+			request_cert,
+			name="tester",
+			organization=None,
+			algorithm="ML-DSA-87",
+			out=tmp_path / "missing" / "r.csr",
+			no_passphrase=True,
+			force=False,
+		)
+
+	assert not get_pending_key_file().exists()
+
+
+def test_request_cert_needs_a_passphrase_source_in_non_interactive_mode(
+	signing_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+	monkeypatch.delenv("OPSI_SIGNING_PASSPHRASE", raising=False)
+	monkeypatch.delenv("OPSI_SIGNING_PASSPHRASE_FILE", raising=False)
+
+	with patch("plugins.signing.python.config") as mock_config, pytest.raises(click.ClickException, match="passphrase is required"):
+		mock_config.interactive = False
+		_invoke(
+			request_cert, name="tester", organization=None, algorithm="ML-DSA-87", out=tmp_path / "r.csr", no_passphrase=False, force=False
+		)
+
+	assert not get_pending_key_file().exists()
+
+
+def test_request_cert_asks_for_the_passphrase_in_interactive_mode(
+	signing_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+	monkeypatch.delenv("OPSI_SIGNING_PASSPHRASE", raising=False)
+	monkeypatch.delenv("OPSI_SIGNING_PASSPHRASE_FILE", raising=False)
+
+	with (
+		patch("plugins.signing.python.config") as mock_config,
+		patch("plugins.signing.python.click.prompt", return_value="secret") as prompt,
+	):
+		mock_config.interactive = True
+		_invoke(
+			request_cert, name="tester", organization=None, algorithm="ML-DSA-87", out=tmp_path / "r.csr", no_passphrase=False, force=False
+		)
+
+	assert prompt.call_args.kwargs["confirmation_prompt"] is True
+	assert b"ENCRYPTED PRIVATE KEY" in get_pending_key_file().read_bytes()
+
+
+@pytest.fixture
+def requested_cert(signing_dir: Path, tmp_path: Path) -> Path:
+	"""Runs 'cert request' without a passphrase and returns the CSR file."""
+	csr_file = tmp_path / "request.csr"
+	_invoke(request_cert, name="tester", organization=None, algorithm="ML-DSA-87", out=csr_file, no_passphrase=True, force=False)
+	return csr_file
+
+
+def _issued_cert_file(csr_file: Path, tmp_path: Path, name: str = "issued.pem") -> Path:
+	cert_file = tmp_path / name
+	cert_file.write_bytes(_issue_cert_for_csr(x509.load_pem_x509_csr(csr_file.read_bytes())))
+	return cert_file
+
+
+def test_install_cert_refuses_mismatched_key(requested_cert: Path, tmp_path: Path) -> None:
+	other_key = ec.generate_private_key(ec.SECP384R1())
+	other_csr = x509.CertificateSigningRequestBuilder(
+		subject_name=x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "someone-else")])
+	).sign(other_key, hashes.SHA384())
+	mismatched = tmp_path / "mismatched.pem"
+	mismatched.write_bytes(_issue_cert_for_csr(other_csr))
+
+	with pytest.raises(click.ClickException, match="does not belong to the pending key"):
+		_invoke(install_cert, cert_file=mismatched)
+
+	assert get_pending_key_file().exists()
+
+
+def test_install_cert_reports_a_file_without_certificate(requested_cert: Path, tmp_path: Path) -> None:
+	garbage = tmp_path / "garbage.pem"
+	garbage.write_text("not a certificate", encoding="ascii")
+
+	with pytest.raises(click.ClickException):
+		_invoke(install_cert, cert_file=garbage)
+
+
+def test_install_cert_happy_path(requested_cert: Path, signing_dir: Path, tmp_path: Path) -> None:
+	# Runs in non-interactive mode, so it would fail if it asked for a passphrase of the unencrypted key
+	_invoke(install_cert, cert_file=_issued_cert_file(requested_cert, tmp_path))
+
+	installed = x509.load_pem_x509_certificates((signing_dir / "signing-cert.pem").read_bytes())
+	assert installed[0].subject.rfc4514_string() == "CN=tester"
+	# Only the leaf and the intermediate remain, the root is not stored
+	assert len(installed) == 2
+	assert not get_pending_key_file().exists()
+
+
+@pytest.mark.parametrize("passphrase_file_content", ["secret", " pass phrase \n"], ids=["plain", "with-spaces"])
+def test_request_and_install_cert_with_passphrase_file(
+	signing_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, passphrase_file_content: str
+) -> None:
+	# The passphrase must be the same one python-opsi finds when it loads the key later,
+	# including spaces around it that only the line break at the end is not part of.
+	passphrase_file = tmp_path / "passphrase"
+	passphrase_file.write_text(passphrase_file_content, encoding="utf-8")
+	monkeypatch.setenv("OPSI_SIGNING_PASSPHRASE_FILE", str(passphrase_file))
+	csr_file = tmp_path / "request.csr"
+
+	_invoke(request_cert, name="tester", organization=None, algorithm="ECDSA-SHA384", out=csr_file, no_passphrase=False, force=False)
+	assert b"ENCRYPTED PRIVATE KEY" in get_pending_key_file().read_bytes()
+	_invoke(install_cert, cert_file=_issued_cert_file(csr_file, tmp_path))
+
+	identity = load_signing_identity(signing_dir)
+	assert identity.cert_chain[0].subject.rfc4514_string() == "CN=tester"
+
+
+def test_install_cert_reports_details(requested_cert: Path, tmp_path: Path) -> None:
+	issued = _issued_cert_file(requested_cert, tmp_path)
+
+	# console_print()'s default output_type (MESSAGE) goes to stderr, not stdout - see opsicli/io.py.
+	exit_code, _stdout, stderr = run_cli(["signing", "cert", "install", str(issued)], service_config=False)
+
+	assert exit_code == 0
+	assert "CN=tester" in stderr
+	assert "method: ML-DSA-87" in stderr
+	assert "valid:" in stderr
+	assert "fingerprint:" in stderr
