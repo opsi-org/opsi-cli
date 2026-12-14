@@ -20,7 +20,7 @@ pyinstaller:
       - purecrypt
     windows:
       - pip._vendor.platformdirs.windows
-    darwin:
+    macos:
       - pip._vendor.platformdirs.macos
   collect_submodules:
     - opsicli
