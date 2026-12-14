@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import getpass
 import os
+import sys
 from collections.abc import Callable, Iterator
 from contextlib import suppress
 from pathlib import Path
@@ -23,14 +24,23 @@ from opsi.crypt.signing import (
 	get_pending_key_file,
 	install_signing_identity,
 	load_cert_chain,
+	load_signing_identity,
 	request_signing_certificate,
 	resolve_signing_passphrase,
 )
 from opsi.logging import get_logger
+from opsi.opsi.package import (
+	OpsiPackage,
+	add_signature_to_package,
+	create_package_md5_file,
+	create_package_zsync_file,
+	read_package_signature_file,
+	sign_package_archive,
+)
 
 from opsicli.cli_helpers import OPSICLIGroup
 from opsicli.config import config
-from opsicli.io import console_print
+from opsicli.io import OutputType, console_print
 from opsicli.plugin import OPSICLIPlugin
 
 __version__ = "0.2.0"
@@ -259,8 +269,37 @@ def package_group(ctx: click.Context) -> None:
 def sign_package(package_paths: tuple[Path, ...], replace: bool) -> None:
 	"""
 	opsi-cli signing package sign subcommand.
+	Signs each package with the locally-stored signing identity: adds a further signature next
+	to any existing ones by default (replacing an existing signature from the same identity),
+	or pass --replace to discard them all first and sign from scratch. Also (re)creates the
+	package's .md5 and .zsync files.
 	"""
-	raise click.ClickException("Not implemented yet.")
+	try:
+		identity = load_signing_identity(passphrase=_ask_passphrase("Passphrase of the signing key", confirm=False))
+	except SigningError as exc:
+		raise click.ClickException(str(exc)) from exc
+
+	exit_code = 0
+	for package_path in package_paths:
+		try:
+			if replace or read_package_signature_file(package_path) is None:
+				opsi_package = OpsiPackage(package_archive=package_path)
+				result = sign_package_archive(opsi_package.product, package_path, identity.signer, identity.cert_chain)
+			else:
+				# Adds a further signature; replaces an existing entry from the same signer
+				# (subject, issuer) and method instead of duplicating it.
+				result = add_signature_to_package(package_path, identity.signer, identity.cert_chain)
+			create_package_md5_file(package_path)
+			create_package_zsync_file(package_path)
+		except Exception as exc:
+			exit_code = 1
+			logger.exception("Failed to sign '%s'", package_path)
+			console_print(f"Failed to sign '{package_path}': {exc}", output_type=OutputType.ERROR_MESSAGE)
+			continue
+		console_print(f"Signed '{package_path}' as '{result.signer}'.")
+		if result.expires_soon:
+			console_print(f"Warning: the signer certificate expires on {result.valid_until}.")
+	sys.exit(exit_code)
 
 
 @package_group.command(name="unsign", short_help="Remove signatures from one or more OPSI packages")

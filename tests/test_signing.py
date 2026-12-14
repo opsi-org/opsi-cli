@@ -22,6 +22,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from opsi.crypt.signing import EKU_OPSI_PACKAGE, get_pending_key_file, load_signing_identity
+from opsi.opsi.package import read_package_signature_file
 
 from plugins.signing.python import _detect_identity, install_cert, request_cert
 
@@ -360,3 +361,112 @@ def test_install_cert_reports_details(requested_cert: Path, tmp_path: Path) -> N
 	assert "method: ML-DSA-87" in stderr
 	assert "valid:" in stderr
 	assert "fingerprint:" in stderr
+
+
+@pytest.fixture
+def installed_identity(requested_cert: Path, signing_dir: Path, tmp_path: Path) -> Path:
+	"""Installs a full signing identity (request + install, unencrypted key) and returns the signing directory."""
+	_invoke(install_cert, cert_file=_issued_cert_file(requested_cert, tmp_path))
+	return signing_dir
+
+
+_TEST_PACKAGE_CONTROL_TOML = """[Package]
+version = 1
+
+[Product]
+type = "LocalbootProduct"
+id = "signing-testproduct"
+name = "Signing Test Product"
+version = "1.0"
+"""
+
+
+@pytest.fixture
+def test_package_archive(tmp_path: Path) -> Path:
+	"""Builds a minimal real .opsi package archive (via 'package make') to sign in tests."""
+	source_dir = tmp_path / "source" / "signing-testproduct" / "OPSI"
+	source_dir.mkdir(parents=True)
+	(source_dir / "control.toml").write_text(_TEST_PACKAGE_CONTROL_TOML, encoding="utf-8")
+	build_dir = tmp_path / "build"
+	build_dir.mkdir()
+	exit_code, _stdout, stderr = run_cli(["package", "make", str(source_dir.parent), str(build_dir)], service_config=False)
+	assert exit_code == 0, stderr
+	return build_dir / "signing-testproduct_1.0-1.opsi"
+
+
+def test_sign_package_creates_the_first_signature(installed_identity: Path, test_package_archive: Path) -> None:
+	exit_code, _stdout, stderr = run_cli(["signing", "package", "sign", str(test_package_archive)], service_config=False)
+
+	assert exit_code == 0, stderr
+	assert "Signed" in stderr
+	doc = read_package_signature_file(test_package_archive)
+	assert doc is not None
+	assert len(doc["signatures"]) == 1
+	assert test_package_archive.with_suffix(".opsi.md5").exists()
+	assert test_package_archive.with_suffix(".opsi.zsync").exists()
+
+
+def test_sign_package_default_replaces_a_signature_from_the_same_identity(installed_identity: Path, test_package_archive: Path) -> None:
+	run_cli(["signing", "package", "sign", str(test_package_archive)], service_config=False)
+
+	exit_code, _stdout, stderr = run_cli(["signing", "package", "sign", str(test_package_archive)], service_config=False)
+
+	assert exit_code == 0, stderr
+	doc = read_package_signature_file(test_package_archive)
+	assert doc is not None
+	assert len(doc["signatures"]) == 1
+
+
+def _install_identity(name: str, tmp_path: Path) -> None:
+	"""Requests and installs a further signing identity under the current signing_dir, for a different CN."""
+	csr_file = tmp_path / f"request-{name}.csr"
+	_invoke(request_cert, name=name, organization=None, algorithm="ML-DSA-87", out=csr_file, no_passphrase=True, force=True)
+	_invoke(install_cert, cert_file=_issued_cert_file(csr_file, tmp_path, name=f"issued-{name}.pem"))
+
+
+def test_sign_package_adds_a_signature_from_a_different_identity(
+	installed_identity: Path, test_package_archive: Path, tmp_path: Path
+) -> None:
+	run_cli(["signing", "package", "sign", str(test_package_archive)], service_config=False)
+	_install_identity("second-signer", tmp_path)
+
+	exit_code, _stdout, stderr = run_cli(["signing", "package", "sign", str(test_package_archive)], service_config=False)
+
+	assert exit_code == 0, stderr
+	doc = read_package_signature_file(test_package_archive)
+	assert doc is not None
+	assert len(doc["signatures"]) == 2
+	assert {entry["signer"] for entry in doc["signatures"]} == {"CN=tester", "CN=second-signer"}
+
+
+def test_sign_package_replace_discards_existing_signatures(installed_identity: Path, test_package_archive: Path) -> None:
+	run_cli(["signing", "package", "sign", str(test_package_archive)], service_config=False)
+
+	exit_code, _stdout, stderr = run_cli(["signing", "package", "sign", "--replace", str(test_package_archive)], service_config=False)
+
+	assert exit_code == 0, stderr
+	doc = read_package_signature_file(test_package_archive)
+	assert doc is not None
+	assert len(doc["signatures"]) == 1
+
+
+def test_sign_package_requires_a_signing_identity(signing_dir: Path, test_package_archive: Path) -> None:
+	exit_code, _stdout, stderr = run_cli(["signing", "package", "sign", str(test_package_archive)], service_config=False)
+
+	assert exit_code != 0
+	assert "No signing identity found" in stderr
+
+
+def test_sign_package_reports_a_failure_without_stopping_the_other_packages(
+	installed_identity: Path, test_package_archive: Path, tmp_path: Path
+) -> None:
+	broken = tmp_path / "broken.opsi"
+	broken.write_bytes(b"not an OPSI package")
+
+	exit_code, _stdout, stderr = run_cli(["signing", "package", "sign", str(broken), str(test_package_archive)], service_config=False)
+
+	assert exit_code == 1
+	# rich wraps long lines, so check the pieces rather than one exact substring
+	assert "Failed to sign" in stderr
+	assert broken.name in stderr
+	assert read_package_signature_file(test_package_archive) is not None
