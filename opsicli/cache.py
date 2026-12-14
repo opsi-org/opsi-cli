@@ -15,8 +15,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Self
 
-import orjson
 from opsi.logging import get_logger
+from opsi.serialization import json_decode, json_encode
 
 from opsicli.config import config
 
@@ -53,8 +53,8 @@ class Cache:
 		if self._cache_file.exists():
 			with open(self._cache_file, "rb") as file:
 				try:
-					self._data = orjson.loads(file.read()) or {}
-				except orjson.JSONDecodeError:
+					self._data = json_decode(file.read()) or {}
+				except ValueError:
 					self._data = {}
 		self._loaded = True
 		self._modified = False
@@ -65,7 +65,7 @@ class Cache:
 			self._cache_file.parent.mkdir(parents=True)
 		with open(self._cache_file, "wb") as file:
 			self._cache_file.chmod(0o600)
-			file.write(orjson.dumps(self._data))
+			file.write(json_encode(self._data))
 		self._modified = False
 
 	def clear(self) -> None:
