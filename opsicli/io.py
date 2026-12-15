@@ -12,6 +12,7 @@ input output
 import csv
 import inspect
 import io
+import json
 import os
 import re
 import shlex
@@ -28,8 +29,8 @@ from io import BytesIO, StringIO
 from typing import IO, Any, Literal
 
 import msgpack
-import orjson
 from opsi.logging import get_logger
+from opsi.serialization import json_decode
 from opsi.system.info import is_windows
 from rich import print_json
 from rich.color import ANSI_COLOR_NAMES
@@ -501,6 +502,8 @@ def write_output_json(data: Any, metadata: Metadata | None = None, pretty: bool 
 	def to_string(value: Any) -> str:
 		if inspect.isclass(value):
 			return value.__name__
+		if isinstance(value, datetime):
+			return value.isoformat()
 		return str(value)
 
 	if metadata and metadata.attributes and config.attributes and config.attributes != ["all"]:
@@ -509,19 +512,25 @@ def write_output_json(data: Any, metadata: Metadata | None = None, pretty: bool 
 		attributes = {attr.id for attr in metadata.attributes}
 		data = [{attr: value for attr, value in row.items() if attr in attributes} for row in data]
 
-	json = orjson.dumps(
+	pretty_file = pretty and not output_file_is_a_tty()
+	json_data = json.dumps(
 		{"metadata": metadata.as_dict(exclude_attribute_fields=("column_style", "value_style", "validator")), "data": data}
 		if config.metadata and metadata
 		else data,
 		default=to_string,
-		option=orjson.OPT_APPEND_NEWLINE | orjson.OPT_INDENT_2 if pretty and not output_file_is_a_tty() else 0,
-	)
+		ensure_ascii=False,
+		allow_nan=False,
+		indent=2 if pretty_file else None,
+		separators=(",", ":") if not pretty_file else None,
+	).encode("utf-8")
 
-	if pretty and output_file_is_a_tty():
-		print_json(json.decode("utf-8"), highlight=config.color)
+	if pretty and not pretty_file:
+		print_json(json_data.decode("utf-8"), highlight=config.color)
 	else:
 		with output_file_bin() as file:
-			file.write(json)
+			file.write(json_data)
+			if pretty_file:
+				file.write(b"\n")
 			if force_newline:
 				file.write(b"\n")
 
@@ -687,7 +696,7 @@ def read_input_msgpack(data: bytes) -> Any:
 
 
 def read_input_json(data: bytes) -> Any:
-	data = orjson.loads(data)
+	data = json_decode(data)
 	if isinstance(data, dict) and "metadata" in data and "data" in data and not config.metadata:
 		return data["data"]
 	return data
@@ -781,7 +790,7 @@ def read_input() -> Any:
 		try:
 			logger.debug("Trying json")
 			return read_input_json(data)
-		except orjson.JSONDecodeError:
+		except ValueError:
 			if data.count(b";") > data.count(b":"):
 				logger.debug("Trying csv")
 				return read_input_csv(data)

@@ -222,7 +222,7 @@ def get_opsi_cli_download_filename() -> str:
 	system = platform.system().lower()
 	machine = platform.machine().lower()
 	if system == "windows":
-		return "opsi-cli-windows-x86_64.exe"
+		return "opsi-cli-windows-x64.exe"
 	if system == "linux":
 		if machine == "aarch64":
 			return "opsi-cli-linux-arm64.run"
