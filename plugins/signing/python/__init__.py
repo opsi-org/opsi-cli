@@ -9,12 +9,14 @@ opsi-cli signing plugin (OTW16 package signing)
 
 from __future__ import annotations
 
+import datetime
 import getpass
 import os
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import suppress
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import rich_click as click
 from opsi.crypt.signing import (
@@ -28,6 +30,7 @@ from opsi.crypt.signing import (
 	request_signing_certificate,
 	resolve_signing_passphrase,
 )
+from opsi.crypt.ssl import cert_fingerprint_sha256
 from opsi.logging import get_logger
 from opsi.opsi.package import (
 	OpsiPackage,
@@ -35,8 +38,12 @@ from opsi.opsi.package import (
 	create_package_md5_file,
 	create_package_zsync_file,
 	read_package_signature_file,
+	remove_signature_entries,
 	sign_package_archive,
 )
+
+if TYPE_CHECKING:
+	from cryptography.x509 import Certificate
 
 from opsicli.cli_helpers import OPSICLIGroup
 from opsicli.config import config
@@ -314,8 +321,54 @@ def unsign_package(
 ) -> None:
 	"""
 	opsi-cli signing package unsign subcommand.
+	Removes signature entries matching exactly one selection: --expired, --signer, --fingerprint
+	or --all. A selection matching several entries removes all of them; if none remain,
+	OPSI_SIGNATURE.json is removed entirely. --dry-run only lists what would be removed. Also
+	(re)creates the package's .md5 and .zsync files, unless --dry-run is given.
 	"""
-	raise click.ClickException("Not implemented yet.")
+	selected = [
+		name
+		for name, active in (("--expired", expired), ("--signer", bool(signer)), ("--fingerprint", bool(fingerprint)), ("--all", all_))
+		if active
+	]
+	if len(selected) != 1:
+		raise click.UsageError("Specify exactly one of --expired, --signer, --fingerprint or --all.")
+	predicate = _unsign_predicate(expired=expired, signer=signer, fingerprint=fingerprint, all_=all_)
+
+	exit_code = 0
+	for package_path in package_paths:
+		try:
+			removed = remove_signature_entries(package_path, predicate, dry_run=dry_run)
+		except Exception as exc:
+			exit_code = 1
+			logger.exception("Failed to unsign '%s'", package_path)
+			console_print(f"Failed to unsign '{package_path}': {exc}", output_type=OutputType.ERROR_MESSAGE)
+			continue
+		if not removed:
+			console_print(f"No matching signature entries in '{package_path}'.")
+			continue
+		verb = "Would remove" if dry_run else "Removed"
+		for entry in removed:
+			console_print(f"{verb} signature of '{entry.signer}' (fingerprint {entry.fingerprint}) from '{package_path}'.")
+		if not dry_run:
+			create_package_md5_file(package_path)
+			create_package_zsync_file(package_path)
+	sys.exit(exit_code)
+
+
+def _unsign_predicate(
+	*, expired: bool, signer: tuple[str, ...], fingerprint: tuple[str, ...], all_: bool
+) -> Callable[[Certificate, dict[str, Any]], bool]:
+	if all_:
+		return lambda _cert, _entry: True
+	if expired:
+		now = datetime.datetime.now(datetime.UTC)
+		return lambda cert, _entry: cert.not_valid_after_utc < now
+	if signer:
+		signers = set(signer)
+		return lambda _cert, entry: entry.get("signer") in signers
+	fingerprints = {value.lower() for value in fingerprint}
+	return lambda cert, _entry: cert_fingerprint_sha256(cert) in fingerprints
 
 
 @package_group.command(name="verify", short_help="Verify an OPSI package's signature")
