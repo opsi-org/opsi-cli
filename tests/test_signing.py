@@ -584,3 +584,45 @@ def test_unsign_package_reports_a_failure_without_stopping_the_other_packages(
 	assert "Failed to unsign" in stderr
 	assert broken.name in stderr
 	assert read_package_signature_file(test_package_archive) is None
+
+
+def test_verify_package_reports_a_package_without_a_signature(test_package_archive: Path) -> None:
+	exit_code, _stdout, stderr = run_cli(["signing", "package", "verify", str(test_package_archive)], service_config=False)
+
+	assert exit_code != 0
+	assert "OPSI_SIGNATURE.json is missing" in stderr
+
+
+def test_verify_package_reports_an_untrusted_signer_and_fails(installed_identity: Path, test_package_archive: Path) -> None:
+	run_cli(["signing", "package", "sign", str(test_package_archive)], service_config=False)
+	fingerprint = _leaf_fingerprint(test_package_archive)
+
+	# The test sandbox has no trust.toml at the real system paths, so the trust store has no
+	# anchors - the signer is genuinely untrusted here, regardless of its own validity.
+	exit_code, _stdout, stderr = run_cli(["signing", "package", "verify", str(test_package_archive)], service_config=False)
+
+	assert exit_code != 0
+	assert "signer: CN=tester" in stderr
+	assert f"fingerprint: {fingerprint}" in stderr
+	assert "method: ML-DSA-87" in stderr
+	assert "validity:" in stderr
+	assert "state: " in stderr
+	assert "trusted root" in stderr
+
+
+def test_verify_package_reports_a_corrupted_package_without_stopping_the_others(tmp_path: Path, test_package_archive: Path) -> None:
+	# A corrupted archive is reported through the normal result (valid=False, no signers), not
+	# raised as an exception - _verify_package() in python-opsi handles this gracefully.
+	broken = tmp_path / "broken.opsi"
+	broken.write_bytes(b"not an OPSI package")
+
+	exit_code, _stdout, stderr = run_cli(
+		["signing", "package", "verify", str(broken), str(test_package_archive)], service_config=False
+	)
+
+	assert exit_code == 1
+	# rich wraps long lines, so check the pieces rather than one exact substring
+	assert broken.name in stderr
+	assert "Could not verify package" in stderr
+	# Both packages were processed independently: the second message proves the loop continued.
+	assert "OPSI_SIGNATURE.json is missing" in stderr

@@ -20,6 +20,8 @@ from typing import TYPE_CHECKING, Any
 
 import rich_click as click
 from opsi.crypt.signing import (
+	SIGNING_TRUST_LOCAL_FILE,
+	SIGNING_TRUST_SHIPPED_FILE,
 	SigningAlgorithm,
 	SigningError,
 	describe_signer_certificate,
@@ -27,6 +29,7 @@ from opsi.crypt.signing import (
 	install_signing_identity,
 	load_cert_chain,
 	load_signing_identity,
+	load_trust_store,
 	request_signing_certificate,
 	resolve_signing_passphrase,
 )
@@ -40,6 +43,7 @@ from opsi.opsi.package import (
 	read_package_signature_file,
 	remove_signature_entries,
 	sign_package_archive,
+	verify_package_archive,
 )
 
 if TYPE_CHECKING:
@@ -370,13 +374,39 @@ def _unsign_predicate(
 	return lambda cert, _entry: cert_fingerprint_sha256(cert) in fingerprints
 
 
-@package_group.command(name="verify", short_help="Verify an OPSI package's signature")
-@click.argument("package_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
-def verify_package(package_path: Path) -> None:
+@package_group.command(name="verify", short_help="Verify one or more OPSI packages' signatures")
+@click.argument("package_paths", nargs=-1, required=True, type=click.Path(exists=True, dir_okay=False, path_type=Path))
+def verify_package(package_paths: tuple[Path, ...]) -> None:
 	"""
 	opsi-cli signing package verify subcommand.
+	Verifies each package's signature against the trust store and shows, for every signature
+	entry, the signer, fingerprint, method, validity and state (valid, expired, or a reason).
+	Sets a non-zero exit code if a package's signature is not valid.
 	"""
-	raise click.ClickException("Not implemented yet.")
+	trust_store = load_trust_store(shipped=SIGNING_TRUST_SHIPPED_FILE, local=SIGNING_TRUST_LOCAL_FILE)
+
+	exit_code = 0
+	for package_path in package_paths:
+		try:
+			result = verify_package_archive(package_path, trust_store)
+		except Exception as exc:
+			exit_code = 1
+			logger.exception("Failed to verify '%s'", package_path)
+			console_print(f"Failed to verify '{package_path}': {exc}", output_type=OutputType.ERROR_MESSAGE)
+			continue
+		console_print(f"{package_path}:")
+		if not result.signers:
+			console_print(f"  {result.reason or 'Not signed'}")
+		for signer in result.signers:
+			state = "valid" if signer.valid else "expired" if signer.expired else signer.reason or "invalid"
+			console_print(f"  signer: {signer.identity}")
+			console_print(f"  fingerprint: {signer.fingerprint}")
+			console_print(f"  method: {signer.method}")
+			console_print(f"  validity: {signer.not_valid_before} to {signer.not_valid_after}")
+			console_print(f"  state: {state}")
+		if not result.valid:
+			exit_code = 1
+	sys.exit(exit_code)
 
 
 class SigningPlugin(OPSICLIPlugin):
