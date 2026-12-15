@@ -558,7 +558,7 @@ def test_unsign_package_dry_run_does_not_change_the_package(installed_identity: 
 	md5_before = md5_file.read_bytes()
 
 	exit_code, _stdout, stderr = run_cli(
-		["signing", "package", "unsign", "--all", "--dry-run", str(test_package_archive)], service_config=False
+		["--dry-run", "signing", "package", "unsign", "--all", str(test_package_archive)], service_config=False
 	)
 
 	assert exit_code == 0, stderr
