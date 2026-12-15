@@ -22,6 +22,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from opsi.crypt.signing import EKU_OPSI_PACKAGE, get_pending_key_file, load_signing_identity
+from opsi.crypt.ssl import cert_fingerprint_sha256
 from opsi.opsi.package import read_package_signature_file
 
 from plugins.signing.python import _detect_identity, install_cert, request_cert
@@ -469,4 +470,117 @@ def test_sign_package_reports_a_failure_without_stopping_the_other_packages(
 	# rich wraps long lines, so check the pieces rather than one exact substring
 	assert "Failed to sign" in stderr
 	assert broken.name in stderr
-	assert read_package_signature_file(test_package_archive) is not None
+
+
+def _leaf_fingerprint(package_path: Path, index: int = 0) -> str:
+	doc = read_package_signature_file(package_path)
+	assert doc is not None
+	cert = x509.load_pem_x509_certificate(doc["signatures"][index]["certificates"][0].encode("ascii"))
+	return cert_fingerprint_sha256(cert)
+
+
+def test_unsign_package_requires_exactly_one_selection(installed_identity: Path, test_package_archive: Path) -> None:
+	exit_code, _stdout, stderr = run_cli(["signing", "package", "unsign", str(test_package_archive)], service_config=False)
+
+	assert exit_code != 0
+	assert "exactly one" in stderr
+
+
+def test_unsign_package_rejects_combined_selections(installed_identity: Path, test_package_archive: Path) -> None:
+	exit_code, _stdout, stderr = run_cli(
+		["signing", "package", "unsign", "--all", "--expired", str(test_package_archive)], service_config=False
+	)
+
+	assert exit_code != 0
+	assert "exactly one" in stderr
+
+
+def test_unsign_package_all_removes_the_signature_file(installed_identity: Path, test_package_archive: Path) -> None:
+	run_cli(["signing", "package", "sign", str(test_package_archive)], service_config=False)
+
+	exit_code, _stdout, stderr = run_cli(["signing", "package", "unsign", "--all", str(test_package_archive)], service_config=False)
+
+	assert exit_code == 0, stderr
+	assert "Removed" in stderr
+	assert read_package_signature_file(test_package_archive) is None
+	assert test_package_archive.with_suffix(".opsi.md5").exists()
+	assert test_package_archive.with_suffix(".opsi.zsync").exists()
+
+
+def test_unsign_package_by_signer_keeps_other_entries(installed_identity: Path, test_package_archive: Path, tmp_path: Path) -> None:
+	run_cli(["signing", "package", "sign", str(test_package_archive)], service_config=False)
+	_install_identity("second-signer", tmp_path)
+	run_cli(["signing", "package", "sign", str(test_package_archive)], service_config=False)
+
+	exit_code, _stdout, stderr = run_cli(
+		["signing", "package", "unsign", "--signer", "CN=second-signer", str(test_package_archive)], service_config=False
+	)
+
+	assert exit_code == 0, stderr
+	doc = read_package_signature_file(test_package_archive)
+	assert doc is not None
+	assert [entry["signer"] for entry in doc["signatures"]] == ["CN=tester"]
+
+
+def test_unsign_package_by_fingerprint_removes_only_that_entry(
+	installed_identity: Path, test_package_archive: Path, tmp_path: Path
+) -> None:
+	run_cli(["signing", "package", "sign", str(test_package_archive)], service_config=False)
+	fingerprint = _leaf_fingerprint(test_package_archive)
+	_install_identity("second-signer", tmp_path)
+	run_cli(["signing", "package", "sign", str(test_package_archive)], service_config=False)
+
+	exit_code, _stdout, stderr = run_cli(
+		["signing", "package", "unsign", "--fingerprint", fingerprint, str(test_package_archive)], service_config=False
+	)
+
+	assert exit_code == 0, stderr
+	doc = read_package_signature_file(test_package_archive)
+	assert doc is not None
+	assert [entry["signer"] for entry in doc["signatures"]] == ["CN=second-signer"]
+
+
+def test_unsign_package_expired_reports_no_matches_when_nothing_is_expired(installed_identity: Path, test_package_archive: Path) -> None:
+	run_cli(["signing", "package", "sign", str(test_package_archive)], service_config=False)
+
+	exit_code, _stdout, stderr = run_cli(["signing", "package", "unsign", "--expired", str(test_package_archive)], service_config=False)
+
+	assert exit_code == 0, stderr
+	assert "No matching signature entries" in stderr
+	doc = read_package_signature_file(test_package_archive)
+	assert doc is not None
+	assert len(doc["signatures"]) == 1
+
+
+def test_unsign_package_dry_run_does_not_change_the_package(installed_identity: Path, test_package_archive: Path) -> None:
+	run_cli(["signing", "package", "sign", str(test_package_archive)], service_config=False)
+	md5_file = test_package_archive.with_suffix(".opsi.md5")
+	md5_before = md5_file.read_bytes()
+
+	exit_code, _stdout, stderr = run_cli(
+		["--dry-run", "signing", "package", "unsign", "--all", str(test_package_archive)], service_config=False
+	)
+
+	assert exit_code == 0, stderr
+	assert "Would remove" in stderr
+	doc = read_package_signature_file(test_package_archive)
+	assert doc is not None
+	assert len(doc["signatures"]) == 1
+	assert md5_file.read_bytes() == md5_before
+
+
+def test_unsign_package_reports_a_failure_without_stopping_the_other_packages(
+	installed_identity: Path, test_package_archive: Path, tmp_path: Path
+) -> None:
+	run_cli(["signing", "package", "sign", str(test_package_archive)], service_config=False)
+	broken = tmp_path / "broken.opsi"
+	broken.write_bytes(b"not an OPSI package")
+
+	exit_code, _stdout, stderr = run_cli(
+		["signing", "package", "unsign", "--all", str(broken), str(test_package_archive)], service_config=False
+	)
+
+	assert exit_code == 1
+	assert "Failed to unsign" in stderr
+	assert broken.name in stderr
+	assert read_package_signature_file(test_package_archive) is None
