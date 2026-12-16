@@ -168,7 +168,6 @@ def test_from_file_backend_backup_file(legacy_backend: tuple[Path, Path], tmp_pa
 	with patch("plugins.backup.python.get_opsi_conf_host_id", return_value=None):
 		result = CliRunner().invoke(cli, args)
 	assert result.exit_code == 0, result.output
-	assert backup_file.stat().st_mode & 0o777 == 0o600
 	assert not backup_file.with_name(f"{filename}.tmp").exists()
 
 	data = read_backup(backup_file, password)
@@ -184,6 +183,17 @@ def test_from_file_backend_backup_file(legacy_backend: tuple[Path, Path], tmp_pa
 	assert objects["ObjectToGroup"][0]["objectId"] == "client1.test.tld"
 	assert objects["User"] == []
 	assert objects["AuditSoftware"] == []
+
+
+@pytest.mark.not_windows
+def test_from_file_backend_file_permissions(legacy_backend: tuple[Path, Path], tmp_path: Path) -> None:
+	base_dir, host_key_file = legacy_backend
+	backup_file = tmp_path / "backup.msgpack.lz4"
+	result = CliRunner().invoke(
+		cli, ["from-file-backend", str(backup_file), "--base-dir", str(base_dir), "--host-key-file", str(host_key_file)]
+	)
+	assert result.exit_code == 0, result.output
+	assert backup_file.stat().st_mode & 0o777 == 0o600
 
 
 def test_from_file_backend_dry_run_writes_nothing(legacy_backend: tuple[Path, Path], tmp_path: Path) -> None:
