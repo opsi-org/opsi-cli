@@ -30,6 +30,7 @@ from opsi.crypt.signing import (
 )
 from opsi.crypt.ssl import cert_fingerprint_sha256
 from opsi.opsi.package import read_package_signature_file
+from opsi.system.file.operation import write_private_file
 
 from plugins.signing.python import _detect_identity, install_cert, issue_cert, request_cert, revoke
 
@@ -338,11 +339,14 @@ def _build_issuing_ca(tmp_path: Path, *, purpose: x509.ObjectIdentifier = EKU_OP
 		.sign(ca_key, hashes.SHA384())
 	)
 	ca_key_file = tmp_path / "ca-key.pem"
-	ca_key_file.write_bytes(
-		ca_key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+	# write_private_file() restricts access to the current user on both POSIX (chmod) and
+	# Windows (ACL), unlike a plain write_bytes() + chmod() which is a no-op on Windows and
+	# leaves the file with whatever (too open) ACL the temp directory already has.
+	write_private_file(
+		ca_key_file,
+		ca_key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()),
+		overwrite=True,
 	)
-	if PLATFORM != "windows":
-		ca_key_file.chmod(0o600)
 	ca_cert_file = tmp_path / "ca-cert.pem"
 	ca_cert_file.write_bytes(ca_cert.public_bytes(serialization.Encoding.PEM))
 	return ca_key_file, ca_cert_file
