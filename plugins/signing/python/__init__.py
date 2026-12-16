@@ -400,8 +400,8 @@ def verify_package(package_paths: tuple[Path, ...]) -> None:
 		for signer in result.signers:
 			state = "valid" if signer.valid else "expired" if signer.expired else signer.reason or "invalid"
 			console_print(f"  signer: {signer.identity}")
-			console_print(f"  fingerprint: {signer.fingerprint}")
-			console_print(f"  method: {signer.method}")
+			console_print(f"  fingerprint: {signer.fingerprint_sha256}")
+			console_print(f"  method: {signer.signature_algorithm}")
 			console_print(f"  validity: {signer.not_valid_before} to {signer.not_valid_after}")
 			console_print(f"  state: {state}")
 		if not result.valid:
