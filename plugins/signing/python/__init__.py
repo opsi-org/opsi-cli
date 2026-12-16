@@ -20,20 +20,31 @@ from typing import TYPE_CHECKING, Any
 
 import rich_click as click
 from opsi.crypt.signing import (
+	EKU_OPSI_PACKAGE,
+	EKU_OPSI_REPOSITORY_METADATA,
+	ISSUANCE_DEFAULT_VALIDITY_DAYS,
+	ISSUANCE_MAX_VALIDITY_DAYS,
+	SIGNING_CA_PASSPHRASE_ENV,
+	SIGNING_CA_PASSPHRASE_FILE_ENV,
 	SIGNING_TRUST_LOCAL_FILE,
 	SIGNING_TRUST_SHIPPED_FILE,
 	SigningAlgorithm,
 	SigningError,
 	describe_signer_certificate,
+	get_key_algorithm,
 	get_pending_key_file,
 	install_signing_identity,
+	issue_signing_certificate,
 	load_cert_chain,
 	load_signing_identity,
+	load_signing_key,
 	load_trust_store,
+	read_signing_request,
 	request_signing_certificate,
 	resolve_signing_passphrase,
+	revoke_fingerprint,
 )
-from opsi.crypt.ssl import cert_fingerprint_sha256
+from opsi.crypt.ssl import cert_fingerprint_sha256, format_signer_subject, public_key_fingerprint_sha256, write_certs_to_file
 from opsi.logging import get_logger
 from opsi.opsi.package import (
 	OpsiPackage,
@@ -232,7 +243,7 @@ def install_cert(cert_file: Path) -> None:
 @click.option(
 	"--ca-config",
 	type=click.Path(exists=True, dir_okay=False, path_type=Path),
-	help="signing.toml with [key] source = 'external'. Selects the key source 'external'.",
+	help="signing.toml with [key] source = 'external'. Selects the key source 'external'. Not supported yet.",
 )
 @click.option(
 	"--purpose",
@@ -241,29 +252,95 @@ def install_cert(cert_file: Path) -> None:
 	show_default=True,
 	help="Purpose of the certificate.",
 )
-@click.option("--days", type=int, default=365, show_default=True, help="Validity in days. Maximum 730.")
+@click.option(
+	"--days",
+	type=int,
+	default=None,
+	help=f"Validity in days (1 to {ISSUANCE_MAX_VALIDITY_DAYS}). Default: {ISSUANCE_DEFAULT_VALIDITY_DAYS}, shortened "
+	"without error if the intermediate CA expires sooner.",
+)
 @click.option(
 	"--out",
+	required=True,
 	type=click.Path(dir_okay=False, path_type=Path),
 	help="Chain file: signer certificate first, then the intermediate certificates.",
 )
-@click.option("--yes", is_flag=True, default=False, help="Skip the confirmation prompt before signing.")
+@click.option("--yes", is_flag=True, default=False, help="Skip the confirmation prompt before issuing.")
 def issue_cert(
-	csr: Path, ca_cert: Path, ca_key: Path | None, ca_config: Path | None, purpose: str, days: int, out: Path | None, yes: bool
+	csr: Path, ca_cert: Path, ca_key: Path | None, ca_config: Path | None, purpose: str, days: int | None, out: Path, yes: bool
 ) -> None:
 	"""
 	opsi-cli signing cert issue subcommand.
+	Signs a certificate signing request with the key of the intermediate CA (issuer side). Only a key
+	file (--ca-key) is supported for now, not an external signing command (--ca-config).
 	"""
-	raise click.ClickException("Not implemented yet.")
+	if ca_config:
+		raise click.ClickException("--ca-config (an external signing command) is not supported yet. Use --ca-key.")
+	if ca_key is None:
+		raise click.ClickException("Exactly one of --ca-key or --ca-config is required.")
+	if out.exists():
+		raise click.ClickException(f"'{out}' already exists.")
+
+	purpose_oid = {"package": EKU_OPSI_PACKAGE, "repository-metadata": EKU_OPSI_REPOSITORY_METADATA}[purpose]
+	try:
+		loaded_csr = read_signing_request(csr)
+		ca_cert_chain = load_cert_chain(ca_cert)
+		ca_private_key = load_signing_key(
+			ca_key,
+			_ask_passphrase("Passphrase of the intermediate CA key", confirm=False),
+			file_env=SIGNING_CA_PASSPHRASE_FILE_ENV,
+			value_env=SIGNING_CA_PASSPHRASE_ENV,
+		)
+		chain, actual_days = issue_signing_certificate(
+			loaded_csr, ca_key=ca_private_key, ca_cert_chain=ca_cert_chain, days=days, purpose=purpose_oid
+		)
+	except SigningError as exc:
+		raise click.ClickException(str(exc)) from exc
+
+	issued = chain[0]
+	console_print(f"subject: {format_signer_subject(issued)}")
+	console_print(f"purpose: {purpose}")
+	console_print(f"method: {get_key_algorithm(issued.public_key())}")
+	console_print(f"validity: {issued.not_valid_before_utc} to {issued.not_valid_after_utc} ({actual_days} days)")
+	console_print(f"fingerprint of the public key: {public_key_fingerprint_sha256(issued.public_key())}")  # ty: ignore[invalid-argument-type]
+	if not yes:
+		if not config.interactive:
+			raise click.ClickException("Pass --yes to issue without a confirmation prompt in non-interactive mode.")
+		click.confirm("Issue this certificate?", abort=True)
+
+	try:
+		write_certs_to_file(chain, out)
+	except OSError as exc:
+		raise click.ClickException(f"Could not write '{out}': {exc}") from exc
+
+	console_print(f"Issued the certificate. Wrote the chain to '{out}'.")
+	console_print(f"serial number: {issued.serial_number}")
+	console_print(f"fingerprint: {cert_fingerprint_sha256(issued)}")
 
 
 @cert_group.command(name="revoke", short_help="Block a certificate fingerprint")
-@click.argument("path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
-def revoke(path: Path) -> None:
+@click.argument("fingerprint")
+@click.option(
+	"--local",
+	type=click.Path(dir_okay=False, path_type=Path),
+	default=SIGNING_TRUST_LOCAL_FILE,
+	show_default=True,
+	help="The trust.toml managed by the administrator.",
+)
+def revoke(fingerprint: str, local: Path) -> None:
 	"""
 	opsi-cli signing cert revoke subcommand.
+	Blocks the SHA-256 fingerprint of a certificate immediately in the local trust.toml (PKG-TRUST-12).
 	"""
-	raise click.ClickException("Not implemented yet.")
+	try:
+		added = revoke_fingerprint(local, fingerprint)
+	except SigningError as exc:
+		raise click.ClickException(str(exc)) from exc
+
+	if added:
+		console_print(f"Blocked fingerprint '{fingerprint.lower()}' in '{local}'.")
+	else:
+		console_print(f"Fingerprint '{fingerprint.lower()}' was already blocked in '{local}'.")
 
 
 @cli.group(name="package", short_help="Sign and verify OPSI packages")
@@ -321,7 +398,9 @@ def sign_package(package_paths: tuple[Path, ...], replace: bool) -> None:
 @click.option("--fingerprint", multiple=True, help="Remove the entry of the signer certificate with this SHA-256 fingerprint (repeatable).")
 @click.option("--all", "all_", is_flag=True, default=False, help="Remove all signature entries.")
 @dry_run_capable
-def unsign_package(package_paths: tuple[Path, ...], expired: bool, signer: tuple[str, ...], fingerprint: tuple[str, ...], all_: bool) -> None:
+def unsign_package(
+	package_paths: tuple[Path, ...], expired: bool, signer: tuple[str, ...], fingerprint: tuple[str, ...], all_: bool
+) -> None:
 	"""
 	opsi-cli signing package unsign subcommand.
 	Removes signature entries matching exactly one selection: --expired, --signer, --fingerprint

@@ -21,11 +21,17 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
-from opsi.crypt.signing import EKU_OPSI_PACKAGE, get_pending_key_file, load_signing_identity
+from opsi.crypt.signing import (
+	EKU_OPSI_PACKAGE,
+	EKU_OPSI_REPOSITORY_METADATA,
+	get_pending_key_file,
+	load_signing_identity,
+	load_trust_store,
+)
 from opsi.crypt.ssl import cert_fingerprint_sha256
 from opsi.opsi.package import read_package_signature_file
 
-from plugins.signing.python import _detect_identity, install_cert, request_cert
+from plugins.signing.python import _detect_identity, install_cert, issue_cert, request_cert, revoke
 
 from .conftest import PLATFORM
 from .utils import run_cli
@@ -299,6 +305,49 @@ def _issued_cert_file(csr_file: Path, tmp_path: Path, name: str = "issued.pem") 
 	return cert_file
 
 
+def _build_issuing_ca(tmp_path: Path, *, purpose: x509.ObjectIdentifier = EKU_OPSI_PACKAGE, valid_days: int = 3650) -> tuple[Path, Path]:
+	"""Builds a throwaway intermediate CA usable with 'cert issue' (path length 0, key_cert_sign, matching EKU) and
+	writes its key and certificate to files, returned as (ca_key_file, ca_cert_file)."""
+	now = datetime.datetime.now(datetime.UTC)
+	ca_key = ec.generate_private_key(ec.SECP384R1())
+	ca_subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Test Issuing CA")])
+	ca_cert = (
+		x509.CertificateBuilder()
+		.subject_name(ca_subject)
+		.issuer_name(ca_subject)
+		.public_key(ca_key.public_key())
+		.serial_number(x509.random_serial_number())
+		.not_valid_before(now)
+		.not_valid_after(now + datetime.timedelta(days=valid_days))
+		.add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+		.add_extension(
+			x509.KeyUsage(
+				digital_signature=False,
+				content_commitment=False,
+				key_encipherment=False,
+				data_encipherment=False,
+				key_agreement=False,
+				key_cert_sign=True,
+				crl_sign=True,
+				encipher_only=False,
+				decipher_only=False,
+			),
+			critical=True,
+		)
+		.add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CODE_SIGNING, purpose]), critical=False)
+		.sign(ca_key, hashes.SHA384())
+	)
+	ca_key_file = tmp_path / "ca-key.pem"
+	ca_key_file.write_bytes(
+		ca_key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+	)
+	if PLATFORM != "windows":
+		ca_key_file.chmod(0o600)
+	ca_cert_file = tmp_path / "ca-cert.pem"
+	ca_cert_file.write_bytes(ca_cert.public_bytes(serialization.Encoding.PEM))
+	return ca_key_file, ca_cert_file
+
+
 def test_install_cert_refuses_mismatched_key(requested_cert: Path, tmp_path: Path) -> None:
 	other_key = ec.generate_private_key(ec.SECP384R1())
 	other_csr = x509.CertificateSigningRequestBuilder(
@@ -362,6 +411,218 @@ def test_install_cert_reports_details(requested_cert: Path, tmp_path: Path) -> N
 	assert "method: ML-DSA-87" in stderr
 	assert "valid:" in stderr
 	assert "fingerprint:" in stderr
+
+
+def test_issue_cert_rejects_ca_config(requested_cert: Path, tmp_path: Path) -> None:
+	_, ca_cert_file = _build_issuing_ca(tmp_path)
+	ca_config_file = tmp_path / "signing.toml"
+	ca_config_file.write_text("[key]\nsource = 'external'\n", encoding="utf-8")
+
+	with pytest.raises(click.ClickException, match="not supported yet"):
+		_invoke(
+			issue_cert,
+			csr=requested_cert,
+			ca_cert=ca_cert_file,
+			ca_key=None,
+			ca_config=ca_config_file,
+			purpose="package",
+			days=None,
+			out=tmp_path / "out.pem",
+			yes=True,
+		)
+
+
+def test_issue_cert_requires_ca_key_or_ca_config(requested_cert: Path, tmp_path: Path) -> None:
+	_, ca_cert_file = _build_issuing_ca(tmp_path)
+
+	with pytest.raises(click.ClickException, match="Exactly one of"):
+		_invoke(
+			issue_cert,
+			csr=requested_cert,
+			ca_cert=ca_cert_file,
+			ca_key=None,
+			ca_config=None,
+			purpose="package",
+			days=None,
+			out=tmp_path / "out.pem",
+			yes=True,
+		)
+
+
+def test_issue_cert_refuses_to_overwrite_an_existing_out_file(requested_cert: Path, tmp_path: Path) -> None:
+	ca_key_file, ca_cert_file = _build_issuing_ca(tmp_path)
+	out_file = tmp_path / "out.pem"
+	out_file.write_text("existing", encoding="ascii")
+
+	with pytest.raises(click.ClickException, match="already exists"):
+		_invoke(
+			issue_cert,
+			csr=requested_cert,
+			ca_cert=ca_cert_file,
+			ca_key=ca_key_file,
+			ca_config=None,
+			purpose="package",
+			days=None,
+			out=out_file,
+			yes=True,
+		)
+
+	assert out_file.read_text(encoding="ascii") == "existing"
+
+
+def test_issue_cert_requires_yes_in_non_interactive_mode(requested_cert: Path, tmp_path: Path) -> None:
+	ca_key_file, ca_cert_file = _build_issuing_ca(tmp_path)
+
+	with patch("plugins.signing.python.config") as mock_config, pytest.raises(click.ClickException, match="Pass --yes"):
+		mock_config.interactive = False
+		_invoke(
+			issue_cert,
+			csr=requested_cert,
+			ca_cert=ca_cert_file,
+			ca_key=ca_key_file,
+			ca_config=None,
+			purpose="package",
+			days=None,
+			out=tmp_path / "out.pem",
+			yes=False,
+		)
+
+	assert not (tmp_path / "out.pem").exists()
+
+
+def test_issue_cert_prompts_for_confirmation_and_aborts_when_declined(requested_cert: Path, tmp_path: Path) -> None:
+	ca_key_file, ca_cert_file = _build_issuing_ca(tmp_path)
+	out_file = tmp_path / "out.pem"
+
+	with (
+		patch("plugins.signing.python.config") as mock_config,
+		patch("plugins.signing.python.click.confirm", side_effect=click.Abort) as confirm,
+	):
+		mock_config.interactive = True
+		with pytest.raises(click.Abort):
+			_invoke(
+				issue_cert,
+				csr=requested_cert,
+				ca_cert=ca_cert_file,
+				ca_key=ca_key_file,
+				ca_config=None,
+				purpose="package",
+				days=None,
+				out=out_file,
+				yes=False,
+			)
+
+	confirm.assert_called_once()
+	assert not out_file.exists()
+
+
+def test_issue_cert_creates_and_writes_the_chain(requested_cert: Path, tmp_path: Path) -> None:
+	ca_key_file, ca_cert_file = _build_issuing_ca(tmp_path)
+	out_file = tmp_path / "out.pem"
+
+	_invoke(
+		issue_cert,
+		csr=requested_cert,
+		ca_cert=ca_cert_file,
+		ca_key=ca_key_file,
+		ca_config=None,
+		purpose="package",
+		days=30,
+		out=out_file,
+		yes=True,
+	)
+
+	chain = x509.load_pem_x509_certificates(out_file.read_bytes())
+	assert len(chain) == 2
+	assert chain[0].subject.rfc4514_string() == "CN=tester"
+	assert chain[1].subject.rfc4514_string() == "CN=Test Issuing CA"
+	assert (chain[0].not_valid_after_utc - chain[0].not_valid_before_utc).days == 30
+
+
+def test_issue_cert_reports_details(requested_cert: Path, tmp_path: Path) -> None:
+	ca_key_file, ca_cert_file = _build_issuing_ca(tmp_path)
+	out_file = tmp_path / "out.pem"
+
+	exit_code, _stdout, stderr = run_cli(
+		[
+			"signing",
+			"cert",
+			"issue",
+			str(requested_cert),
+			"--ca-cert",
+			str(ca_cert_file),
+			"--ca-key",
+			str(ca_key_file),
+			"--out",
+			str(out_file),
+			"--yes",
+		],
+		service_config=False,
+	)
+
+	assert exit_code == 0
+	assert "CN=tester" in stderr
+	assert "purpose: package" in stderr
+	assert "method: " in stderr
+	assert "Issued the certificate." in stderr
+	assert "fingerprint:" in stderr
+
+
+def test_issue_cert_repository_metadata_purpose(requested_cert: Path, tmp_path: Path) -> None:
+	ca_key_file, ca_cert_file = _build_issuing_ca(tmp_path, purpose=EKU_OPSI_REPOSITORY_METADATA)
+	out_file = tmp_path / "out.pem"
+
+	_invoke(
+		issue_cert,
+		csr=requested_cert,
+		ca_cert=ca_cert_file,
+		ca_key=ca_key_file,
+		ca_config=None,
+		purpose="repository-metadata",
+		days=None,
+		out=out_file,
+		yes=True,
+	)
+
+	issued = x509.load_pem_x509_certificates(out_file.read_bytes())[0]
+	eku = issued.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
+	assert EKU_OPSI_REPOSITORY_METADATA in eku
+
+
+def test_revoke_blocks_a_new_fingerprint(tmp_path: Path) -> None:
+	local_file = tmp_path / "trust.toml"
+	fingerprint = "a" * 64
+
+	_invoke(revoke, fingerprint=fingerprint, local=local_file)
+
+	assert fingerprint in local_file.read_text(encoding="utf-8")
+
+
+def test_revoke_reports_when_already_blocked(tmp_path: Path) -> None:
+	local_file = tmp_path / "trust.toml"
+	fingerprint = "b" * 64
+	_invoke(revoke, fingerprint=fingerprint, local=local_file)
+
+	exit_code, _stdout, stderr = run_cli(["signing", "cert", "revoke", fingerprint, "--local", str(local_file)], service_config=False)
+
+	assert exit_code == 0
+	assert "already blocked" in stderr
+
+
+def test_revoke_rejects_an_invalid_fingerprint(tmp_path: Path) -> None:
+	with pytest.raises(click.ClickException, match="not a valid SHA-256 fingerprint"):
+		_invoke(revoke, fingerprint="not-a-fingerprint", local=tmp_path / "trust.toml")
+
+
+def test_revoke_is_picked_up_by_load_trust_store(requested_cert: Path, tmp_path: Path) -> None:
+	cert = x509.load_pem_x509_certificates(_issue_cert_for_csr(x509.load_pem_x509_csr(requested_cert.read_bytes())))[0]
+	fingerprint = cert_fingerprint_sha256(cert)
+	local_file = tmp_path / "trust.toml"
+
+	_invoke(revoke, fingerprint=fingerprint, local=local_file)
+
+	store = load_trust_store(local=local_file)
+	assert store.is_revoked(cert)
 
 
 @pytest.fixture
@@ -616,9 +877,7 @@ def test_verify_package_reports_a_corrupted_package_without_stopping_the_others(
 	broken = tmp_path / "broken.opsi"
 	broken.write_bytes(b"not an OPSI package")
 
-	exit_code, _stdout, stderr = run_cli(
-		["signing", "package", "verify", str(broken), str(test_package_archive)], service_config=False
-	)
+	exit_code, _stdout, stderr = run_cli(["signing", "package", "verify", str(broken), str(test_package_archive)], service_config=False)
 
 	assert exit_code == 1
 	# rich wraps long lines, so check the pieces rather than one exact substring
