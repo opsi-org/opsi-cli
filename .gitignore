@@ -12,3 +12,4 @@ __pycache__
 /coverage.xml
 /.idea
 /testreport*.xml
+/OPSI/control
