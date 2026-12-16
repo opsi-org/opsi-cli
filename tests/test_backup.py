@@ -71,6 +71,11 @@ def no_dns_lookup() -> Generator[None]:
 		yield
 
 
+def flatten_output(output: str) -> str:
+	"""Remove the box drawing and line wrapping of rich error messages."""
+	return " ".join(output.replace("│", " ").split())
+
+
 def write_file(path: Path, content: str) -> None:
 	path.parent.mkdir(parents=True, exist_ok=True)
 	path.write_text(content, encoding="utf-8")
@@ -200,7 +205,7 @@ def test_from_file_backend_existing_file(legacy_backend: tuple[Path, Path], tmp_
 	args = ["from-file-backend", str(backup_file), "--base-dir", str(base_dir), "--host-key-file", str(host_key_file)]
 	result = CliRunner().invoke(cli, args)
 	assert result.exit_code != 0
-	assert "already exists" in result.output
+	assert "already exists" in flatten_output(result.output)
 	assert backup_file.read_text() == "existing"
 
 	result = CliRunner().invoke(cli, [*args, "--overwrite"])
@@ -221,7 +226,7 @@ def test_from_file_backend_invalid_filename(legacy_backend: tuple[Path, Path], t
 def test_from_file_backend_missing_base_dir(tmp_path: Path) -> None:
 	result = CliRunner().invoke(cli, ["from-file-backend", str(tmp_path / "b.msgpack"), "--base-dir", str(tmp_path / "missing")])
 	assert result.exit_code != 0
-	assert "directory not found" in result.output
+	assert "directory not found" in flatten_output(result.output)
 
 
 def test_resolve_config_server_id() -> None:
