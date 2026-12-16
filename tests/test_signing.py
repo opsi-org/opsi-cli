@@ -407,6 +407,29 @@ def test_sign_package_creates_the_first_signature(installed_identity: Path, test
 	assert test_package_archive.with_suffix(".opsi.zsync").exists()
 
 
+def test_package_info_reports_no_signatures_for_an_unsigned_package(test_package_archive: Path) -> None:
+	exit_code, stdout, stderr = run_cli(["package", "info", str(test_package_archive)], service_config=False)
+
+	assert exit_code == 0, stderr
+	assert "signature_count: 0" in stdout
+
+
+def test_package_info_shows_the_signature_of_a_signed_package(installed_identity: Path, test_package_archive: Path) -> None:
+	run_cli(["signing", "package", "sign", str(test_package_archive)], service_config=False)
+
+	exit_code, stdout, stderr = run_cli(["--attributes", "all", "package", "info", str(test_package_archive)], service_config=False)
+
+	assert exit_code == 0, stderr
+	assert "signature_count: 1" in stdout
+	# rich wraps long lines, so check the pieces rather than one exact substring
+	stdout_nowrap = stdout.replace("\n", "")
+	assert "signer: CN=tester" in stdout_nowrap
+	assert "method: ML-DSA-87" in stdout_nowrap
+	assert "fingerprint:" in stdout_nowrap
+	assert "validity:" in stdout_nowrap
+	assert "state:" in stdout_nowrap
+
+
 def test_sign_package_default_replaces_a_signature_from_the_same_identity(installed_identity: Path, test_package_archive: Path) -> None:
 	run_cli(["signing", "package", "sign", str(test_package_archive)], service_config=False)
 
@@ -616,9 +639,7 @@ def test_verify_package_reports_a_corrupted_package_without_stopping_the_others(
 	broken = tmp_path / "broken.opsi"
 	broken.write_bytes(b"not an OPSI package")
 
-	exit_code, _stdout, stderr = run_cli(
-		["signing", "package", "verify", str(broken), str(test_package_archive)], service_config=False
-	)
+	exit_code, _stdout, stderr = run_cli(["signing", "package", "verify", str(broken), str(test_package_archive)], service_config=False)
 
 	assert exit_code == 1
 	# rich wraps long lines, so check the pieces rather than one exact substring
