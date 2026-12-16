@@ -12,8 +12,9 @@ from typing import Literal
 
 import rich_click as click
 from click.shell_completion import CompletionItem
+from opsi.crypt.signing import SIGNING_TRUST_LOCAL_FILE, SIGNING_TRUST_SHIPPED_FILE, load_trust_store
 from opsi.logging import get_logger
-from opsi.opsi.package import OpsiPackage, create_package_md5_file, create_package_zsync_file
+from opsi.opsi.package import OpsiPackage, create_package_md5_file, create_package_zsync_file, verify_package_archive
 from opsi.opsi.service.model.object import ProductDependency, ProductOnDepot
 from opsi.system.file.temp import TempDir
 
@@ -245,12 +246,25 @@ def info(packages: list[str]) -> None:
 	Show information about opsi packages.
 	"""
 	data = []
+	trust_store = load_trust_store(shipped=SIGNING_TRUST_SHIPPED_FILE, local=SIGNING_TRUST_LOCAL_FILE)
 	with TempDir() as temp_dir:
 		local_packages = process_local_packages(packages, temp_dir)
 		# path_to_opsipackage maps package paths to OpsiPackage objects (metadata)
 		path_to_opsipackage = map_and_sort_packages(local_packages)
 		for package, op in path_to_opsipackage.items():
 			product_icon = next(iter(op.product_icons), None)
+			try:
+				verification = verify_package_archive(package, trust_store)
+				signers = verification.signers
+			except Exception as err:  # noqa: BLE001
+				logger.warning("Failed to read the signature of '%s': %s", package, err)
+				signers = []
+			signatures = "; ".join(
+				f"signer: {signer.identity}, fingerprint: {signer.fingerprint_sha256}, method: {signer.signature_algorithm}, "
+				f"validity: {signer.not_valid_before} to {signer.not_valid_after}, "
+				f"state: {'valid' if signer.valid else 'expired' if signer.expired else signer.reason or 'invalid'}"
+				for signer in signers
+			)
 			data.append(
 				{
 					"package_path": str(package.resolve()),
@@ -268,6 +282,8 @@ def info(packages: list[str]) -> None:
 					"product_icon_height": product_icon.height if product_icon else None,
 					"product_icon_size": product_icon.size if product_icon else None,
 					"product_icon_hash": product_icon.hash if product_icon else None,
+					"signature_count": len(signers),
+					"signatures": signatures,
 				}
 			)
 

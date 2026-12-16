@@ -40,6 +40,13 @@ COMMAND_METADATA = {
 			Attribute(id="product_icon_height", description="The height of the product icon in pixels.", data_type="int"),
 			Attribute(id="product_icon_size", description="The size of the product icon in bytes.", data_type="int"),
 			Attribute(id="product_icon_hash", description="The BLAKE3 hash of the product icon.", data_type="str"),
+			Attribute(id="signature_count", description="The number of signature entries of the package.", data_type="int"),
+			Attribute(
+				id="signatures",
+				description="The signer, fingerprint, method, validity and state of every signature entry.",
+				data_type="str",
+				selected=False,
+			),
 		]
 	),
 	"package_install": Metadata(
