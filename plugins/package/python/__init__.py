@@ -7,14 +7,21 @@
 opsi-cli package plugin
 """
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 
 import rich_click as click
 from click.shell_completion import CompletionItem
-from opsi.crypt.signing import SIGNING_TRUST_LOCAL_FILE, SIGNING_TRUST_SHIPPED_FILE, load_trust_store
+from opsi.crypt.signing import (
+	SIGNING_TRUST_LOCAL_FILE,
+	SIGNING_TRUST_SHIPPED_FILE,
+	SigningError,
+	load_signing_identity,
+	load_trust_store,
+)
 from opsi.logging import get_logger
-from opsi.opsi.package import OpsiPackage, create_package_md5_file, create_package_zsync_file, verify_package_archive
+from opsi.opsi.package import OpsiPackage, create_package_md5_file, create_package_zsync_file, sign_package_archive, verify_package_archive
 from opsi.opsi.service.model.object import ProductDependency, ProductOnDepot
 from opsi.system.file.temp import TempDir
 
@@ -57,6 +64,19 @@ argument_source_dir = click.argument(
 )
 
 
+def _ask_passphrase(prompt_text: str) -> Callable[[], str]:
+	"""Asks for a passphrase, but only if python-opsi finds none in the environment and the mode is interactive."""
+
+	def ask() -> str:
+		if not config.interactive:
+			raise click.ClickException(
+				"A passphrase is required. Set OPSI_SIGNING_PASSPHRASE_FILE or OPSI_SIGNING_PASSPHRASE, or run in interactive mode."
+			)
+		return click.prompt(prompt_text, hide_input=True)
+
+	return ask
+
+
 def complete_package_path(ctx: click.Context, param: click.Parameter, incomplete: str) -> list[CompletionItem]:
 	"""
 	Completes the package archive file paths from the current directory or a user-specified directory.
@@ -90,6 +110,7 @@ def cli(ctx: click.Context) -> None:
 @click.option("--custom-only", is_flag=True, help="Flag to use only custom directories", default=False)
 @click.option("--md5/--no-md5", is_flag=True, help="Flag to create md5 checksum for the package", default=True)
 @click.option("--zsync/--no-zsync", is_flag=True, help="Flag to create zsync file for the package", default=True)
+@click.option("--sign", is_flag=True, default=False, help="Sign the created package with the local signing identity.")
 def make(
 	source_dir: Path,
 	destination_dir: Path,
@@ -99,12 +120,23 @@ def make(
 	custom_only: bool,
 	md5: bool,
 	zsync: bool,
+	sign: bool,
 ) -> None:
 	"""
 	opsi-cli package make subcommand.
 	This subcommand is used to create an opsi package.
+	With --sign, the signing identity is checked before anything is built, and the package is
+	signed before the .md5 and .zsync files are created.
 	"""
 	logger.trace("make package")
+
+	identity = None
+	if sign:
+		try:
+			identity = load_signing_identity(passphrase=_ask_passphrase("Passphrase of the signing key"))
+		except SigningError as exc:
+			raise click.ClickException(str(exc)) from exc
+
 	with get_progress() as progress:
 		progress_listener = PackageProgressListener(progress, "[cyan]Creating opsi package...")
 
@@ -126,6 +158,15 @@ def make(
 			logger.error(err, exc_info=True)  # noqa: G201
 			raise
 
+		signature_result = None
+		if identity:
+			logger.info("Signing '%s'", package_archive)
+			try:
+				signature_result = sign_package_archive(opsi_package.product, package_archive, identity.signer, identity.cert_chain)
+			except Exception as err:
+				logger.error(err, exc_info=True)  # noqa: G201
+				raise
+
 		md5_file: Path | None = None
 		zsync_file: Path | None = None
 		try:
@@ -144,6 +185,12 @@ def make(
 			raise
 
 	console_print(f"The opsi package was created at '{package_archive}'", output_type=OutputType.MESSAGE)
+	if signature_result:
+		console_print(f"Signed as '{signature_result.signer}'.", output_type=OutputType.MESSAGE)
+		if signature_result.expires_soon:
+			console_print(
+				f"Warning: the signer certificate expires on {signature_result.valid_until}.", output_type=OutputType.WARNING_MESSAGE
+			)
 	if md5_file:
 		console_print(f"The md5sum file was created at '{md5_file}'", output_type=OutputType.MESSAGE)
 	if zsync_file:

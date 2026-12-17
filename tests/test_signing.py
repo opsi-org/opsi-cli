@@ -395,6 +395,53 @@ def test_package_archive(tmp_path: Path) -> Path:
 	return build_dir / "signing-testproduct_1.0-1.opsi"
 
 
+def test_package_make_sign_signs_before_md5_and_zsync(installed_identity: Path, tmp_path: Path) -> None:
+	source_dir = tmp_path / "source" / "signing-testproduct" / "OPSI"
+	source_dir.mkdir(parents=True)
+	(source_dir / "control.toml").write_text(_TEST_PACKAGE_CONTROL_TOML, encoding="utf-8")
+	build_dir = tmp_path / "build"
+	build_dir.mkdir()
+
+	exit_code, _stdout, stderr = run_cli(["package", "make", str(source_dir.parent), str(build_dir), "--sign"], service_config=False)
+
+	assert exit_code == 0, stderr
+	assert "Signed as 'CN=tester'" in stderr
+	package_archive = build_dir / "signing-testproduct_1.0-1.opsi"
+	doc = read_package_signature_file(package_archive)
+	assert doc is not None
+	assert len(doc["signatures"]) == 1
+	assert package_archive.with_suffix(".opsi.md5").exists()
+	assert package_archive.with_suffix(".opsi.zsync").exists()
+
+
+def test_package_make_sign_requires_a_signing_identity(signing_dir: Path, tmp_path: Path) -> None:
+	source_dir = tmp_path / "source" / "signing-testproduct" / "OPSI"
+	source_dir.mkdir(parents=True)
+	(source_dir / "control.toml").write_text(_TEST_PACKAGE_CONTROL_TOML, encoding="utf-8")
+	build_dir = tmp_path / "build"
+	build_dir.mkdir()
+
+	exit_code, _stdout, stderr = run_cli(["package", "make", str(source_dir.parent), str(build_dir), "--sign"], service_config=False)
+
+	assert exit_code != 0
+	assert "No signing identity found" in stderr
+	assert not any(build_dir.iterdir())
+
+
+def test_package_make_without_sign_does_not_sign(tmp_path: Path) -> None:
+	source_dir = tmp_path / "source" / "signing-testproduct" / "OPSI"
+	source_dir.mkdir(parents=True)
+	(source_dir / "control.toml").write_text(_TEST_PACKAGE_CONTROL_TOML, encoding="utf-8")
+	build_dir = tmp_path / "build"
+	build_dir.mkdir()
+
+	exit_code, _stdout, stderr = run_cli(["package", "make", str(source_dir.parent), str(build_dir)], service_config=False)
+
+	assert exit_code == 0, stderr
+	package_archive = build_dir / "signing-testproduct_1.0-1.opsi"
+	assert read_package_signature_file(package_archive) is None
+
+
 def test_sign_package_creates_the_first_signature(installed_identity: Path, test_package_archive: Path) -> None:
 	exit_code, _stdout, stderr = run_cli(["signing", "package", "sign", str(test_package_archive)], service_config=False)
 
