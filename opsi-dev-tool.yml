@@ -18,6 +18,9 @@ pyinstaller:
       - rich.tree
       - rich.progress
       - purecrypt
+      - cryptography.hazmat.primitives.hashes
+      - cryptography.hazmat.primitives.ciphers.aead
+      - cryptography.hazmat.primitives.kdf.pbkdf2
     windows:
       - pip._vendor.platformdirs.windows
     macos:
