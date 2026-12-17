@@ -215,6 +215,7 @@ def quiet_print(*args: Any, **kwargs: Any) -> None:
 @config.get_click_option("totp_value", long_option="--totp-value", help=f"{config.get_description('totp_value')}")
 @config.get_click_option("sso", is_flag=True, help=f"{config.get_description('sso')}")
 @config.get_click_option("dry_run", long_option="--dry-run/--no-dry-run")
+@config.get_click_option("signing_key_source")
 def main(*args: str, **kwargs: str) -> None:
 	"""
 	opsi command line interface\n

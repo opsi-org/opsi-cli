@@ -55,6 +55,7 @@ from opsicli.types import (
 	OPSIServiceUrlOrServiceName,
 	OutputFormat,
 	Password,
+	SigningKeySource,
 )
 
 if TYPE_CHECKING:
@@ -440,6 +441,15 @@ def get_config_items() -> list[ConfigItem]:
 			group="General",
 			default=False,
 			description="Simulation only. Does not perform actions.",
+		),
+		ConfigItem(
+			name="signing_key_source",
+			type=SigningKeySource,
+			group="General",
+			default=SigningKeySource.AUTO.value,
+			description="Where the signing key comes from, for commands that sign or create a key "
+			"(ignored otherwise). A value other than auto overrides [key] source in signing.toml. "
+			f"Possible values are: {SigningKeySource.possible_values_for_description!s}.",
 		),
 	]
 
