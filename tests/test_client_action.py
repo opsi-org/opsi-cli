@@ -7,6 +7,8 @@
 test_client_action
 """
 
+from __future__ import annotations
+
 import contextlib
 import json
 import re
@@ -18,6 +20,7 @@ from unittest.mock import MagicMock, call, patch
 
 import pytest
 from click.testing import CliRunner
+from opsi.opsi.messagebus import ChannelSubscriptionEventMessage, EventMessage
 from opsi.opsi.service.client import ServiceClient
 from opsi.opsi.service.model.object import NetbootProduct, ProductOnClient
 
@@ -752,6 +755,165 @@ def test_trigger_event(admin_service_client: ServiceClient) -> None:
 		cmd = ["client-action", "--clients", CLIENT1, "trigger-event", "--wakeup", "--wakeup-timeout", "0.5"]
 		exit_code, _stdout, _stderr = run_cli(cmd)
 		assert exit_code == 1  # No way to actually trigger an event or wake up a client
+
+
+@pytest.mark.parametrize("outcome", ["successful", "failed", "incomplete", "not_started", "trigger_failed", "subscription_failed"])
+@pytest.mark.parametrize("installation_status", ["installed", "not_installed"])
+def test_trigger_event_waits_for_all_installations_after_subscribing(outcome: str, installation_status: str) -> None:
+	from plugins.client_action.python import cli
+	from plugins.messagebus.python import EventMessagebusConnection
+
+	with patch("opsicli.messagebus.get_service_connection", return_value=MagicMock(spec=ServiceClient)):
+		connection = EventMessagebusConnection()
+	triggered = False
+
+	def subscribe(message: Any) -> None:
+		assert not triggered
+		assert message.channels == ["event:productOnClient_updated"]
+		if outcome == "subscription_failed":
+			raise ConnectionError("Subscription failed")
+		connection._on_channel_subscription_event(
+			ChannelSubscriptionEventMessage(sender="service:messagebus", channel="session:test", subscribed_channels=message.channels)
+		)
+
+	def trigger(*args: Any, **kwargs: Any) -> None:
+		nonlocal triggered
+		assert connection.subscribed_channels == ["event:productOnClient_updated"]
+		triggered = True
+		if outcome == "trigger_failed":
+			raise RuntimeError("Trigger failed")
+		if outcome == "not_started":
+			return
+		for client, product in [
+			(CLIENT3, PRODUCT1),
+			(CLIENT1, PRODUCT3),
+			(CLIENT1, PRODUCT1),
+			(CLIENT1, PRODUCT1),
+			(CLIENT2, PRODUCT1),
+			(CLIENT1, PRODUCT2),
+			(CLIENT2, PRODUCT2),
+		]:
+			if outcome == "incomplete" and (client, product) == (CLIENT2, PRODUCT2):
+				continue
+			failed = outcome == "failed" and (client, product) == (CLIENT1, PRODUCT1)
+			connection._on_event(
+				EventMessage(
+					sender="service:messagebus",
+					channel="event:productOnClient_updated",
+					event="productOnClient_updated",
+					data={
+						"clientId": client,
+						"productId": product,
+						"installationStatus": "unknown" if failed else installation_status,
+						"actionResult": "failed" if failed else "successful",
+					},
+				)
+			)
+
+	with (
+		patch("plugins.client_action.python.HostControlWorker") as worker,
+		patch("plugins.client_action.python.EventMessagebusConnection", return_value=connection, create=True),
+		patch.object(connection, "connection", return_value=contextlib.nullcontext()),
+		patch.object(connection, "send_message", side_effect=subscribe),
+	):
+		worker.return_value.clients = {CLIENT1, CLIENT2}
+		worker.return_value.trigger_event.side_effect = trigger
+		result = CliRunner().invoke(
+			cli,
+			[
+				"--clients",
+				f"{CLIENT1},{CLIENT2}",
+				"trigger-event",
+				"--event",
+				"test_event",
+				"--wait-for-installation",
+				PRODUCT1,
+				PRODUCT2,
+				PRODUCT1,
+				"--installation-status",
+				installation_status,
+				"--start-timeout",
+				"0",
+				"--timeout",
+				"0",
+			],
+		)
+
+	assert result.exit_code == (0 if outcome == "successful" else 1), result.output
+	assert triggered == (outcome != "subscription_failed")
+	if triggered:
+		worker.return_value.trigger_event.assert_called_once_with("test_event", False, wakeup_timeout=60.0)
+	if outcome == "successful":
+		assert result.stdout.count("Installation completed successfully") == 4
+	elif outcome == "failed":
+		assert "Installation failed" in str(result.exception)
+	elif outcome in ("not_started", "incomplete"):
+		assert "Timed out" in str(result.exception)
+	else:
+		assert str(result.exception) == ("Trigger failed" if outcome == "trigger_failed" else "Subscription failed")
+	assert not connection.event_started_event.is_set()
+	assert not connection.event_found_event.is_set()
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_trigger_event_without_wait_or_with_dry_run_does_not_listen(dry_run: bool) -> None:
+	from opsicli.config import config
+	from plugins.client_action.python import cli
+
+	config.dry_run = dry_run
+	args = ["--clients", CLIENT1, "trigger-event", "--wakeup", "--wakeup-timeout", "30"]
+	if dry_run:
+		args.extend(["--wait-for-installation", PRODUCT1])
+	with (
+		patch("plugins.client_action.python.HostControlWorker") as worker,
+		patch("plugins.client_action.python.EventMessagebusConnection") as connection,
+	):
+		result = CliRunner().invoke(cli, args)
+	assert result.exit_code == 0, result.output
+	worker.return_value.trigger_event.assert_called_once_with("on_demand", True, wakeup_timeout=30.0)
+	connection.assert_not_called()
+
+
+@pytest.mark.parametrize(
+	"args",
+	[
+		["--wait-for-installation"],
+		[PRODUCT1],
+		["--timeout", "10"],
+		["--wait-for-installation", PRODUCT1, "--start-timeout", "-1"],
+		["--wait-for-installation", PRODUCT1, "--start-timeout", "nan"],
+		["--wait-for-installation", PRODUCT1, "--timeout", "inf"],
+	],
+)
+def test_trigger_event_rejects_invalid_wait_options_before_triggering(args: list[str]) -> None:
+	from plugins.client_action.python import cli
+
+	with patch("plugins.client_action.python.HostControlWorker") as worker:
+		result = CliRunner().invoke(cli, ["--clients", CLIENT1, "trigger-event", *args])
+	assert result.exit_code == 2, result.output
+	worker.assert_not_called()
+
+
+def test_wait_for_woken_hosts_does_not_disconnect_installation_listener() -> None:
+	from plugins.client_action.python.host_control_worker import WaitForHostsMessagebusConnection
+
+	service = MagicMock(spec=ServiceClient)
+	service.messagebus_connected = True
+	service.jsonrpc.return_value = [CLIENT1]
+	with patch("opsicli.messagebus.get_service_connection", return_value=service):
+		connection = WaitForHostsMessagebusConnection()
+
+	def subscribe(message: Any) -> None:
+		connection._on_channel_subscription_event(
+			ChannelSubscriptionEventMessage(sender="service:messagebus", channel="session:test", subscribed_channels=message.channels)
+		)
+
+	with (
+		patch.object(connection, "send_message", side_effect=subscribe),
+		patch.object(connection, "_disconnect") as disconnect,
+	):
+		assert connection.wait_for_hosts({CLIENT1}, timeout=0) == ({CLIENT1: None}, {})
+	disconnect.assert_not_called()
 
 
 @pytest.mark.parametrize("timeout_args", [[], ["--wakeup-timeout", "0"], ["--wakeup-timeout", "-1"], ["--wakeup-timeout", "nan"]])

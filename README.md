@@ -56,6 +56,34 @@ So ist ein einfacher Austausch von plugins innerhalb der Community möglich.
 
 ## Sonstiges
 
+### Trigger an event and wait for installations
+
+To avoid missing installation results between separate trigger and wait commands:
+
+```bash
+opsi-cli client-action --clients client.example.org trigger-event \
+  --event on_demand \
+  --wait-for-installation product1 product2 \
+  --start-timeout 60 --timeout 600
+```
+
+Set the products' action requests before running this command. The command confirms
+the messagebus subscription before triggering the event and keeps listening while
+the trigger request is running. It succeeds only when every named product finishes
+successfully on every selected client. A trigger failure, installation failure, or
+timeout produces a nonzero exit code.
+
+`--start-timeout` defaults to 600 seconds and waits for the first installation start
+on a selected client (including dependency products). `--timeout` limits the
+subsequent completion wait; by default it is unlimited. Results received during the
+trigger request are retained. The trigger request and optional wakeup have their own
+timeouts; the installation waits begin after they return.
+Use `--installation-status not_installed` when waiting for uninstallations.
+With `--dry-run`, neither triggering nor waiting is performed.
+
+Without `--wait-for-installation`, event triggering is unchanged. The standalone
+`opsi-cli messagebus wait-for-installation` command remains available.
+
 ### Shell autocomplete
 
 Mit dem Skript ```install.sh``` werden shell-completion Files generiert, welche für bash, zsh und fish registriert werden.

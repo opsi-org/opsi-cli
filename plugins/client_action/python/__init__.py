@@ -9,16 +9,22 @@ opsi-cli basic command line interface for opsi
 client-action plugin
 """
 
+from __future__ import annotations
+
 import math
 import sys
+from functools import partial
 from pathlib import Path
 
 import rich_click as click
+from click.core import ParameterSource
 from opsi.logging import get_logger
 
 from opsicli.cli_helpers import OPSICLIGroup
+from opsicli.config import config
 from opsicli.decorators import dry_run_capable
 from opsicli.io import deprecation_warning
+from opsicli.messagebus import DEFAULT_START_TIMEOUT, EventMessagebusConnection, wait_for_product_installations
 from opsicli.plugin import OPSICLIPlugin
 
 from .client_action_worker import ClientActionArgs
@@ -188,6 +194,7 @@ def set_action_request(ctx: click.Context, **kwargs: str | bool) -> None:
 
 @cli.command(name="trigger-event", short_help="Trigger an event for selected clients")
 @click.pass_context
+@click.argument("products", nargs=-1)
 @click.option(
 	"--event",
 	help="The type of event to trigger",
@@ -206,13 +213,75 @@ def set_action_request(ctx: click.Context, **kwargs: str | bool) -> None:
 	type=float,
 	default=60.0,
 )
+@click.option(
+	"--wait-for-installation",
+	help="Subscribe before triggering, then wait for PRODUCTS to finish on every selected client.",
+	is_flag=True,
+)
+@click.option(
+	"--installation-status",
+	help="Status to wait for with --wait-for-installation.",
+	type=click.Choice(["installed", "not_installed"]),
+	default="installed",
+	show_default=True,
+)
+@click.option(
+	"--start-timeout",
+	help="Seconds to wait for the first installation to start with --wait-for-installation.",
+	type=click.FloatRange(min=0),
+	default=DEFAULT_START_TIMEOUT,
+	show_default=True,
+)
+@click.option(
+	"--timeout",
+	help="Seconds to wait for completion after installation starts with --wait-for-installation.",
+	type=click.FloatRange(min=0),
+	default=None,
+)
 @dry_run_capable
-def trigger_event(ctx: click.Context, event: str, wakeup: bool, wakeup_timeout: float) -> None:
+def trigger_event(
+	ctx: click.Context,
+	event: str,
+	wakeup: bool,
+	wakeup_timeout: float,
+	products: tuple[str, ...],
+	wait_for_installation: bool,
+	installation_status: str,
+	start_timeout: float,
+	timeout: float | None,
+) -> None:
 	"""
-	opsi-cli client-action trigger-event command
+	Trigger an event, optionally waiting for PRODUCTS to finish on all selected clients.
 	"""
+	if wait_for_installation and not products:
+		raise click.UsageError("--wait-for-installation requires at least one product.")
+	if not wait_for_installation:
+		if products:
+			raise click.UsageError("PRODUCTS require --wait-for-installation.")
+		if any(
+			ctx.get_parameter_source(name) == ParameterSource.COMMANDLINE for name in ("installation_status", "start_timeout", "timeout")
+		):
+			raise click.UsageError("--installation-status, --start-timeout and --timeout require --wait-for-installation.")
+	if not math.isfinite(start_timeout) or (timeout is not None and not math.isfinite(timeout)):
+		raise click.UsageError("--start-timeout and --timeout must be finite.")
+
 	worker = HostControlWorker(ctx.obj)
-	worker.trigger_event(event, wakeup, wakeup_timeout=wakeup_timeout)
+	trigger = partial(worker.trigger_event, event, wakeup, wakeup_timeout=wakeup_timeout)
+	if not wait_for_installation or config.dry_run:
+		trigger()
+		if wait_for_installation:
+			logger.notice("Installation wait skipped in dry-run mode")
+		return
+
+	wait_for_product_installations(
+		EventMessagebusConnection(),
+		worker.clients,
+		products,
+		installation_status=installation_status,
+		timeout=timeout,
+		start_timeout=start_timeout,
+		on_subscribed=trigger,
+	)
 
 
 @cli.command(

@@ -21,7 +21,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from threading import Event, Lock
 from types import FrameType
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 from opsi.logging import DEBUG, get_logger
@@ -29,6 +29,7 @@ from opsi.opsi.messagebus import (
 	CONNECTION_USER_CHANNEL,
 	ChannelSubscriptionEventMessage,
 	ChannelSubscriptionRequestMessage,
+	EventMessage,
 	FileChunkMessage,
 	FileDownloadAbortRequestMessage,
 	FileDownloadInformationMessage,
@@ -60,9 +61,13 @@ from rich.color import Color
 from rich.text import Text
 
 from opsicli.config import config
-from opsicli.io import COLORS, LOG_COLORS, OutputType, console_print, read_input_raw_bin
+from opsicli.io import COLORS, LOG_COLORS, OutputType, console_print, read_input_raw_bin, write_output
 from opsicli.opsiservice import get_service_connection
+from opsicli.types import OutputFormat
 from opsicli.utils import raw_terminal
+
+if TYPE_CHECKING:
+	from collections.abc import Collection
 
 if is_windows():
 	import win32console
@@ -185,6 +190,181 @@ class MessagebusConnection(MessagebusListener):
 				# Session subscriptions end with the websocket; a reconnect sends a new subscription event.
 				self.initial_subscription_event.clear()
 				self.subscribed_channels = []
+
+
+EventProgressCallback = Callable[[EventMessage, Literal["start", "result"]], None]
+
+
+class EventMessagebusConnection(MessagebusConnection):
+	"""Receive messagebus events and wait for matching event data."""
+
+	def __init__(self) -> None:
+		super().__init__()
+		self.event_types: set[str] = set()
+		self.event_data_any: list[dict[str, Any]] = []  # Match any data dict (OR).
+		self.event_data_all: list[dict[str, Any]] = []  # Match all data dicts (AND).
+		self.event_start_data: list[dict[str, Any]] = []
+		self._waiting_for_event = False
+		self._on_progress: EventProgressCallback | None = None
+		self._output_type: Literal["message", "event"] | None = None
+		self.event_started_event = Event()
+		self.event_found_event = Event()
+		self.result: list[EventMessage] = []
+
+	def _on_event(self, message: EventMessage) -> None:
+		if self.event_types and message.event not in self.event_types:
+			logger.debug("Received event of unhandled type: %s", message.event)
+			return
+
+		if self._output_type:
+			data = {"event": message.event} | dict(message.data) if self._output_type == "event" else message.to_dict()
+			write_output(data, default_output_format=OutputFormat.PRETTY_JSON, force_newline=True)
+
+		# A trigger RPC can still be running after the terminal event arrives.
+		if self._waiting_for_event and self.event_found_event.is_set():
+			return
+
+		for event_data in self.event_data_any:
+			if all(message.data.get(attr) == val for attr, val in event_data.items()):
+				logger.notice("Received event with matching data: %s (data=%s)", message, message.data)
+				if self._waiting_for_event:
+					if self._on_progress:
+						self._on_progress(message, "result")
+					self.result = [message]
+					self.event_found_event.set()
+					self.event_started_event.set()
+				return
+		for event_data in self.event_data_all:
+			if all(message.data.get(attr) == val for attr, val in event_data.items()):
+				logger.notice("Received event with matching data: %s (data=%s)", message, message.data)
+				if self._waiting_for_event:
+					if self._on_progress:
+						self._on_progress(message, "result")
+					self.result.append(message)
+					if len(self.event_data_all) == 1:
+						self.event_found_event.set()
+					else:
+						self.event_data_all.remove(event_data)
+					self.event_started_event.set()
+				return
+
+		if self._waiting_for_event and any(
+			all(message.data.get(attr) == val for attr, val in event_data.items()) for event_data in self.event_start_data
+		):
+			if self._on_progress:
+				self._on_progress(message, "start")
+			self.event_started_event.set()
+			return
+
+		logger.debug("Received event with non matching data: %s (data=%s)", message, message.data)
+
+	def output_events(
+		self, types: set[str] | None, output_type: Literal["message", "event"] = "event", timeout: float | None = None
+	) -> None:
+		"""Print events until the optional timeout expires."""
+		self.event_types = types or set()
+		self._output_type = output_type
+		with self.connection():
+			self.subscribe_to_channel([f"event:{evt}" for evt in self.event_types])
+			start = time.time()
+			while True:
+				if timeout and time.time() - start > timeout:
+					logger.debug("Timeout reached")
+					break
+				time.sleep(1)
+
+	def wait_for_event(
+		self,
+		type: str,
+		data_any: list[dict[str, Any]] | None = None,
+		data_all: list[dict[str, Any]] | None = None,
+		timeout: float | None = None,
+		start_data: list[dict[str, Any]] | None = None,
+		start_timeout: float | None = None,
+		on_progress: EventProgressCallback | None = None,
+		on_subscribed: Callable[[], None] | None = None,
+	) -> list[EventMessage]:
+		"""Wait for matching events, optionally triggering work after subscription is confirmed."""
+		self.event_types = {type}
+		self.event_data_any = data_any or []
+		self.event_data_all = list(data_all or [])
+		self.event_start_data = start_data or []
+		self._on_progress = on_progress
+		self._waiting_for_event = True
+		logger.notice("Waiting for event of type %r to occur", self.event_types)
+		logger.info("Listening until any of %s is found or all of %s is found", self.event_data_any, self.event_data_all)
+		try:
+			with self.connection():
+				self.subscribe_to_channel([f"event:{evt}" for evt in self.event_types])
+				if on_subscribed:
+					on_subscribed()
+				if self.event_start_data and not self.event_started_event.wait(start_timeout):
+					raise TimeoutError(f"Timed out after waiting {start_timeout:0.1f} seconds for the start event")
+				if not self.event_found_event.wait(timeout):
+					raise TimeoutError(f"Timed out after waiting {timeout:0.1f} seconds for events")
+				return self.result
+		finally:
+			self._waiting_for_event = False
+			self._on_progress = None
+			self.result = []
+			self.event_started_event.clear()
+			self.event_found_event.clear()
+
+
+def wait_for_product_installations(
+	connection: EventMessagebusConnection,
+	clients: Collection[str],
+	products: Collection[str],
+	installation_status: str = "installed",
+	timeout: float | None = None,
+	start_timeout: float = DEFAULT_START_TIMEOUT,
+	on_subscribed: Callable[[], None] | None = None,
+) -> None:
+	"""Report installation progress and require success for every client/product pair."""
+	data_any = [
+		{"clientId": client, "productId": product, "installationStatus": "unknown", "actionResult": "failed"}
+		for client in sorted(set(clients))
+		for product in sorted(set(products))
+	]
+	data_all = [
+		{
+			"clientId": entry["clientId"],
+			"productId": entry["productId"],
+			"installationStatus": installation_status,
+			"actionResult": "successful",
+		}
+		for entry in data_any
+	]
+	start_data = [{"clientId": client, "installationStatus": "unknown"} for client in sorted(set(clients))]
+
+	def report_progress(message: EventMessage, phase: Literal["start", "result"]) -> None:
+		"""Print a start or result update for the matching installation."""
+		status = "started" if phase == "start" else "failed" if message.data["actionResult"] == "failed" else "completed successfully"
+		console_print(
+			f"Installation {status} for {message.data['productId']} on {message.data['clientId']}.", file=sys.stdout, markup=False
+		)
+
+	try:
+		result = connection.wait_for_event(
+			type="productOnClient_updated",
+			data_any=data_any,
+			data_all=data_all,
+			timeout=timeout,
+			start_data=start_data,
+			start_timeout=start_timeout,
+			on_progress=report_progress,
+			on_subscribed=on_subscribed,
+		)
+	except TimeoutError as err:
+		msg = f"Waiting for installation events failed: {err}"
+		logger.error(msg)
+		raise RuntimeError(msg) from None
+
+	for entry in result:
+		write_output(entry.data, default_output_format=OutputFormat.PRETTY_JSON)
+	if result[0].data.get("installationStatus") == "unknown":
+		logger.error("Installation failed")
+		raise RuntimeError("Installation failed")
 
 
 class JSONRPCMessagebusConnection(MessagebusConnection):

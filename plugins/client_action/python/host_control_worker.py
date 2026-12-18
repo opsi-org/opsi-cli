@@ -53,7 +53,8 @@ class WaitForHostsMessagebusConnection(MessagebusConnection):
 		failed: dict[str, str | None] = {}
 		try:
 			self.waiting_for_hosts = hosts.copy()
-			with self.connection():
+			# Installation waiting may already own the shared messagebus connection.
+			with self.register(self.service_client.messagebus) if self.service_client.messagebus_connected else self.connection():
 				self.subscribe_to_channel("event:host_connected")
 
 				for host_id in self.service_client.jsonrpc("host_getMessagebusConnectedIds"):
