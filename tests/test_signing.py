@@ -453,6 +453,52 @@ def test_issue_cert_requires_ca_key_or_ca_config(requested_cert: Path, tmp_path:
 		)
 
 
+def test_issue_cert_rejects_a_mismatched_signing_key_source(requested_cert: Path, tmp_path: Path) -> None:
+	ca_key_file, ca_cert_file = _build_issuing_ca(tmp_path)
+
+	with (
+		patch("plugins.signing.python.config") as mock_config,
+		pytest.raises(click.ClickException, match="--signing-key-source is 'external'"),
+	):
+		mock_config.signing_key_source = "external"
+		_invoke(
+			issue_cert,
+			csr=requested_cert,
+			ca_cert=ca_cert_file,
+			ca_key=ca_key_file,
+			ca_config=None,
+			purpose="package",
+			days=None,
+			out=tmp_path / "out.pem",
+			yes=True,
+		)
+
+	assert not (tmp_path / "out.pem").exists()
+
+
+def test_issue_cert_rejects_the_reserved_pkcs11_key_source(requested_cert: Path, tmp_path: Path) -> None:
+	ca_key_file, ca_cert_file = _build_issuing_ca(tmp_path)
+
+	with (
+		patch("plugins.signing.python.config") as mock_config,
+		pytest.raises(click.ClickException, match="reserved and not implemented yet"),
+	):
+		mock_config.signing_key_source = "pkcs11"
+		_invoke(
+			issue_cert,
+			csr=requested_cert,
+			ca_cert=ca_cert_file,
+			ca_key=ca_key_file,
+			ca_config=None,
+			purpose="package",
+			days=None,
+			out=tmp_path / "out.pem",
+			yes=True,
+		)
+
+	assert not (tmp_path / "out.pem").exists()
+
+
 def test_issue_cert_refuses_to_overwrite_an_existing_out_file(requested_cert: Path, tmp_path: Path) -> None:
 	ca_key_file, ca_cert_file = _build_issuing_ca(tmp_path)
 	out_file = tmp_path / "out.pem"
@@ -479,6 +525,7 @@ def test_issue_cert_requires_yes_in_non_interactive_mode(requested_cert: Path, t
 
 	with patch("plugins.signing.python.config") as mock_config, pytest.raises(click.ClickException, match="Pass --yes"):
 		mock_config.interactive = False
+		mock_config.signing_key_source = "auto"
 		_invoke(
 			issue_cert,
 			csr=requested_cert,
@@ -503,6 +550,7 @@ def test_issue_cert_prompts_for_confirmation_and_aborts_when_declined(requested_
 		patch("plugins.signing.python.click.confirm", side_effect=click.Abort) as confirm,
 	):
 		mock_config.interactive = True
+		mock_config.signing_key_source = "auto"
 		with pytest.raises(click.Abort):
 			_invoke(
 				issue_cert,
@@ -717,6 +765,66 @@ def test_sign_package_creates_the_first_signature(installed_identity: Path, test
 	assert len(doc["signatures"]) == 1
 	assert test_package_archive.with_suffix(".opsi.md5").exists()
 	assert test_package_archive.with_suffix(".opsi.zsync").exists()
+
+
+def test_sign_package_shows_the_resolved_key_source(installed_identity: Path, test_package_archive: Path) -> None:
+	exit_code, _stdout, stderr = run_cli(["signing", "package", "sign", str(test_package_archive)], service_config=False)
+
+	assert exit_code == 0, stderr
+	assert "Using the 'file' key source." in stderr
+
+
+def test_sign_package_rejects_the_reserved_pkcs11_key_source(installed_identity: Path, test_package_archive: Path) -> None:
+	exit_code, _stdout, stderr = run_cli(
+		["--signing-key-source", "pkcs11", "signing", "package", "sign", str(test_package_archive)], service_config=False
+	)
+
+	assert exit_code != 0
+	assert "reserved and not implemented yet" in stderr
+	assert read_package_signature_file(test_package_archive) is None
+
+
+def test_sign_package_key_source_overrides_signing_toml(installed_identity: Path, test_package_archive: Path) -> None:
+	config_file = installed_identity / "signing.toml"
+	config_file.write_text('[key]\nsource = "external"\n[external]\ncommand = ["/bin/false"]\nalgorithm = "ML-DSA-87"\n', encoding="utf-8")
+	config_file.chmod(0o600)
+
+	exit_code, _stdout, stderr = run_cli(
+		["--signing-key-source", "file", "signing", "package", "sign", str(test_package_archive)], service_config=False
+	)
+
+	assert exit_code == 0, stderr
+	assert "Using the 'file' key source." in stderr
+
+
+def test_request_cert_rejects_the_external_key_source(signing_dir: Path, tmp_path: Path) -> None:
+	out = tmp_path / "request.csr"
+
+	exit_code, _stdout, stderr = run_cli(
+		["--signing-key-source", "external", "signing", "cert", "request", "--name", "tester", "--no-passphrase", "--out", str(out)],
+		service_config=False,
+	)
+
+	assert exit_code != 0
+	assert "cannot create a key with the key source 'external'" in stderr
+	assert not out.exists()
+	assert not get_pending_key_file().exists()
+
+
+def test_package_make_sign_rejects_the_reserved_pkcs11_key_source(signing_dir: Path, tmp_path: Path) -> None:
+	source_dir = tmp_path / "source" / "signing-testproduct" / "OPSI"
+	source_dir.mkdir(parents=True)
+	(source_dir / "control.toml").write_text(_TEST_PACKAGE_CONTROL_TOML, encoding="utf-8")
+	build_dir = tmp_path / "build"
+	build_dir.mkdir()
+
+	exit_code, _stdout, stderr = run_cli(
+		["--signing-key-source", "pkcs11", "package", "make", str(source_dir.parent), str(build_dir), "--sign"], service_config=False
+	)
+
+	assert exit_code != 0
+	assert "reserved and not implemented yet" in stderr
+	assert not any(build_dir.iterdir())
 
 
 def test_package_info_reports_no_signatures_for_an_unsigned_package(test_package_archive: Path) -> None:

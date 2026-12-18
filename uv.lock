@@ -1070,7 +1070,7 @@ wheels = [
 
 [[package]]
 name = "opsi-cli"
-version = "4.3.48.0"
+version = "4.3.48.1"
 source = { editable = "." }
 dependencies = [
     { name = "annotated-types" },
@@ -1508,7 +1508,7 @@ wheels = [
 
 [[package]]
 name = "python-opsi"
-version = "4.3.39.5"
+version = "4.3.39.6"
 source = { registry = "https://pypi.uib.gmbh/simple" }
 dependencies = [
     { name = "aiofiles" },
@@ -1544,9 +1544,9 @@ dependencies = [
     { name = "wmi", marker = "sys_platform == 'win32'" },
     { name = "zstandard" },
 ]
-sdist = { url = "https://pypi.uib.gmbh/packages/python_opsi-4.3.39.5.tar.gz", hash = "sha256:e4a13c52ad966341d520769c8af918dc74bba4326fa5494ba0ee12ede315e217" }
+sdist = { url = "https://pypi.uib.gmbh/packages/python_opsi-4.3.39.6.tar.gz", hash = "sha256:46efe152c732ecb8275834be54c3e1ff8f953da38a9ed645dbee19bf167f0276" }
 wheels = [
-    { url = "https://pypi.uib.gmbh/packages/python_opsi-4.3.39.5-py3-none-any.whl", hash = "sha256:bc1ba8dfa73e87921f44d82276c463ec9d583a9cf4a3914842147500a0aff9f7" },
+    { url = "https://pypi.uib.gmbh/packages/python_opsi-4.3.39.6-py3-none-any.whl", hash = "sha256:21a111566faf0c886f7d9132082867dda13fb23e007a07e7e987b8f8db86158f" },
 ]
 
 [[package]]

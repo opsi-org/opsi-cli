@@ -109,6 +109,21 @@ class EditFormat(ConfigStrEnum):
 		}[self]
 
 
+class SigningKeySource(ConfigStrEnum):
+	AUTO = "auto"
+	FILE = "file"
+	EXTERNAL = "external"
+	PKCS11 = "pkcs11"
+
+	@classproperty
+	def possible_values(cls) -> list[str]:
+		return [v.value for v in SigningKeySource]
+
+	@classproperty
+	def possible_values_for_description(self) -> str:
+		return ", ".join([f"[metavar]{v.value}[/metavar]" for v in SigningKeySource])
+
+
 class Attributes(list):
 	def __init__(self, value: list | str) -> None:
 		if isinstance(value, str):

@@ -95,6 +95,16 @@ def _detect_identity() -> tuple[str, bool]:
 	return "root", False
 
 
+def _signing_key_source() -> str:
+	"""Reads the global --signing-key-source option, rejecting the still-reserved 'pkcs11' value early."""
+	key_source = config.signing_key_source
+	if key_source == "pkcs11":
+		raise click.ClickException(
+			"The key source 'pkcs11' is reserved and not implemented yet. Pass --signing-key-source auto, file or external."
+		)
+	return key_source
+
+
 def _ask_passphrase(prompt_text: str, *, confirm: bool) -> Callable[[], str]:
 	"""Asks for a passphrase, but only if python-opsi finds none in the environment and the mode is interactive."""
 
@@ -164,6 +174,11 @@ def request_cert(name: str | None, organization: str | None, algorithm: str, out
 	machine. Send the CSR to uib or your own CA; once you get a signed certificate back, run
 	'opsi-cli signing cert install <file>' to finish setting up the signing identity.
 	"""
+	if _signing_key_source() == "external":
+		raise click.ClickException(
+			"'signing cert request' cannot create a key with the key source 'external'. Pass --signing-key-source auto or file."
+		)
+
 	# Checked here as well as by python-opsi, so that this happens before the passphrase is asked for
 	pending_key_file = get_pending_key_file()
 	if out.exists() and not force:
@@ -278,6 +293,9 @@ def issue_cert(
 		raise click.ClickException("--ca-config (an external signing command) is not supported yet. Use --ca-key.")
 	if ca_key is None:
 		raise click.ClickException("Exactly one of --ca-key or --ca-config is required.")
+	key_source = _signing_key_source()
+	if key_source not in ("auto", "file"):
+		raise click.ClickException(f"--ca-key selects the key source 'file', but --signing-key-source is '{key_source}'.")
 	if out.exists():
 		raise click.ClickException(f"'{out}' already exists.")
 
@@ -298,6 +316,7 @@ def issue_cert(
 		raise click.ClickException(str(exc)) from exc
 
 	issued = chain[0]
+	console_print("Using the 'file' key source.")
 	console_print(f"subject: {format_signer_subject(issued)}")
 	console_print(f"purpose: {purpose}")
 	console_print(f"method: {get_key_algorithm(issued.public_key())}")
@@ -364,9 +383,12 @@ def sign_package(package_paths: tuple[Path, ...], replace: bool) -> None:
 	package's .md5 and .zsync files.
 	"""
 	try:
-		identity = load_signing_identity(passphrase=_ask_passphrase("Passphrase of the signing key", confirm=False))
+		identity = load_signing_identity(
+			passphrase=_ask_passphrase("Passphrase of the signing key", confirm=False), key_source=_signing_key_source()
+		)
 	except SigningError as exc:
 		raise click.ClickException(str(exc)) from exc
+	console_print(f"Using the '{identity.source}' key source.")
 
 	exit_code = 0
 	for package_path in package_paths:

@@ -132,8 +132,13 @@ def make(
 
 	identity = None
 	if sign:
+		key_source = config.signing_key_source
+		if key_source == "pkcs11":
+			raise click.ClickException(
+				"The key source 'pkcs11' is reserved and not implemented yet. Pass --signing-key-source auto, file or external."
+			)
 		try:
-			identity = load_signing_identity(passphrase=_ask_passphrase("Passphrase of the signing key"))
+			identity = load_signing_identity(passphrase=_ask_passphrase("Passphrase of the signing key"), key_source=key_source)
 		except SigningError as exc:
 			raise click.ClickException(str(exc)) from exc
 
@@ -185,8 +190,8 @@ def make(
 			raise
 
 	console_print(f"The opsi package was created at '{package_archive}'", output_type=OutputType.MESSAGE)
-	if signature_result:
-		console_print(f"Signed as '{signature_result.signer}'.", output_type=OutputType.MESSAGE)
+	if identity and signature_result:
+		console_print(f"Signed as '{signature_result.signer}' using the '{identity.source}' key source.", output_type=OutputType.MESSAGE)
 		if signature_result.expires_soon:
 			console_print(
 				f"Warning: the signer certificate expires on {signature_result.valid_until}.", output_type=OutputType.WARNING_MESSAGE
