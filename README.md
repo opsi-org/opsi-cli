@@ -73,6 +73,16 @@ the trigger request is running. It succeeds only when every named product finish
 successfully on every selected client. A trigger failure, installation failure, or
 timeout produces a nonzero exit code.
 
+Add `--ignore-trigger-errors` with `--wait-for-installation` if a reboot or an
+already running startup event can process the queued requests without another
+event trigger. Trigger request errors (including client reachability, wakeup,
+RPC and connection errors) are logged as warnings, and the existing subscription
+keeps listening, including for results received during the trigger request.
+The command still requires successful installation results for every selected
+client/product pair. Subscription errors, installation failures and installation
+wait timeouts still produce a nonzero exit code. This option does not retry the
+trigger and cannot be used without `--wait-for-installation`.
+
 `--start-timeout` defaults to 600 seconds and waits for the first installation start
 on a selected client (including dependency products). `--timeout` limits the
 subsequent completion wait; by default it is unlimited. Results received during the

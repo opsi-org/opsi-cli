@@ -20,6 +20,7 @@ from unittest.mock import MagicMock, call, patch
 
 import pytest
 from click.testing import CliRunner
+from opsi.exception import OpsiServiceError
 from opsi.opsi.messagebus import ChannelSubscriptionEventMessage, EventMessage
 from opsi.opsi.service.client import ServiceClient
 from opsi.opsi.service.model.object import NetbootProduct, ProductOnClient
@@ -757,9 +758,24 @@ def test_trigger_event(admin_service_client: ServiceClient) -> None:
 		assert exit_code == 1  # No way to actually trigger an event or wake up a client
 
 
-@pytest.mark.parametrize("outcome", ["successful", "failed", "incomplete", "not_started", "trigger_failed", "subscription_failed"])
+@pytest.mark.parametrize(
+	"outcome",
+	[
+		"successful",
+		"failed",
+		"incomplete",
+		"not_started",
+		"trigger_failed",
+		"subscription_failed",
+		"trigger_failed_successful",
+		"trigger_failed_installation_failed",
+	],
+)
+@pytest.mark.parametrize("ignore_trigger_errors", [False, True])
 @pytest.mark.parametrize("installation_status", ["installed", "not_installed"])
-def test_trigger_event_waits_for_all_installations_after_subscribing(outcome: str, installation_status: str) -> None:
+def test_trigger_event_waits_for_all_installations_after_subscribing(
+	outcome: str, installation_status: str, ignore_trigger_errors: bool
+) -> None:
 	from plugins.client_action.python import cli
 	from plugins.messagebus.python import EventMessagebusConnection
 
@@ -795,7 +811,7 @@ def test_trigger_event_waits_for_all_installations_after_subscribing(outcome: st
 		]:
 			if outcome == "incomplete" and (client, product) == (CLIENT2, PRODUCT2):
 				continue
-			failed = outcome == "failed" and (client, product) == (CLIENT1, PRODUCT1)
+			failed = outcome in ("failed", "trigger_failed_installation_failed") and (client, product) == (CLIENT1, PRODUCT1)
 			connection._on_event(
 				EventMessage(
 					sender="service:messagebus",
@@ -809,12 +825,15 @@ def test_trigger_event_waits_for_all_installations_after_subscribing(outcome: st
 					},
 				)
 			)
+		if outcome.startswith("trigger_failed_"):
+			raise RuntimeError("Trigger failed")
 
 	with (
 		patch("plugins.client_action.python.HostControlWorker") as worker,
 		patch("plugins.client_action.python.EventMessagebusConnection", return_value=connection, create=True),
 		patch.object(connection, "connection", return_value=contextlib.nullcontext()),
 		patch.object(connection, "send_message", side_effect=subscribe),
+		patch("plugins.client_action.python.logger.warning") as warning,
 	):
 		worker.return_value.clients = {CLIENT1, CLIENT2}
 		worker.return_value.trigger_event.side_effect = trigger
@@ -836,21 +855,28 @@ def test_trigger_event_waits_for_all_installations_after_subscribing(outcome: st
 				"0",
 				"--timeout",
 				"0",
+				*(["--ignore-trigger-errors"] if ignore_trigger_errors else []),
 			],
 		)
 
-	assert result.exit_code == (0 if outcome == "successful" else 1), result.output
+	successful = outcome == "successful" or (ignore_trigger_errors and outcome == "trigger_failed_successful")
+	assert result.exit_code == (0 if successful else 1), result.output
 	assert triggered == (outcome != "subscription_failed")
 	if triggered:
 		worker.return_value.trigger_event.assert_called_once_with("test_event", False, wakeup_timeout=60.0)
-	if outcome == "successful":
+	if ignore_trigger_errors and outcome.startswith("trigger_failed"):
+		warning.assert_called_once()
+		assert "Trigger failed" in str(warning.call_args)
+	else:
+		warning.assert_not_called()
+	if successful:
 		assert result.stdout.count("Installation completed successfully") == 4
-	elif outcome == "failed":
+	elif outcome == "failed" or (ignore_trigger_errors and outcome == "trigger_failed_installation_failed"):
 		assert "Installation failed" in str(result.exception)
-	elif outcome in ("not_started", "incomplete"):
+	elif outcome in ("not_started", "incomplete") or (ignore_trigger_errors and outcome == "trigger_failed"):
 		assert "Timed out" in str(result.exception)
 	else:
-		assert str(result.exception) == ("Trigger failed" if outcome == "trigger_failed" else "Subscription failed")
+		assert str(result.exception) == ("Trigger failed" if outcome.startswith("trigger_failed") else "Subscription failed")
 	assert not connection.event_started_event.is_set()
 	assert not connection.event_found_event.is_set()
 
@@ -874,12 +900,52 @@ def test_trigger_event_without_wait_or_with_dry_run_does_not_listen(dry_run: boo
 	connection.assert_not_called()
 
 
+@pytest.mark.parametrize("ignore_trigger_errors", [False, True])
+@pytest.mark.parametrize("trigger_error", [ConnectionError("Connection lost"), OpsiServiceError("RPC failed")])
+def test_trigger_event_request_errors_continue_waiting_only_when_enabled(trigger_error: Exception, ignore_trigger_errors: bool) -> None:
+	from plugins.client_action.python import cli
+
+	wait_continued = False
+
+	def wait(*args: Any, **kwargs: Any) -> None:
+		"""Confirm waiting continues after the subscribed trigger callback returns."""
+		nonlocal wait_continued
+		kwargs["on_subscribed"]()
+		wait_continued = True
+
+	with (
+		patch("plugins.client_action.python.HostControlWorker") as worker,
+		patch("plugins.client_action.python.EventMessagebusConnection"),
+		patch("plugins.client_action.python.wait_for_product_installations", side_effect=wait),
+		patch("plugins.client_action.python.logger.warning") as warning,
+	):
+		worker.return_value.trigger_event.side_effect = trigger_error
+		result = CliRunner().invoke(
+			cli,
+			[
+				"--clients",
+				CLIENT1,
+				"trigger-event",
+				"--wait-for-installation",
+				PRODUCT1,
+				*(["--ignore-trigger-errors"] if ignore_trigger_errors else []),
+			],
+		)
+
+	assert result.exit_code == (0 if ignore_trigger_errors else 1), result.output
+	assert wait_continued == ignore_trigger_errors
+	assert warning.call_count == int(ignore_trigger_errors)
+	if not ignore_trigger_errors:
+		assert result.exception is trigger_error
+
+
 @pytest.mark.parametrize(
 	"args",
 	[
 		["--wait-for-installation"],
 		[PRODUCT1],
 		["--timeout", "10"],
+		["--ignore-trigger-errors"],
 		["--wait-for-installation", PRODUCT1, "--start-timeout", "-1"],
 		["--wait-for-installation", PRODUCT1, "--start-timeout", "nan"],
 		["--wait-for-installation", PRODUCT1, "--timeout", "inf"],

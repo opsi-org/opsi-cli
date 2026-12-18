@@ -13,11 +13,11 @@ from __future__ import annotations
 
 import math
 import sys
-from functools import partial
 from pathlib import Path
 
 import rich_click as click
 from click.core import ParameterSource
+from opsi.exception import OpsiError
 from opsi.logging import get_logger
 
 from opsicli.cli_helpers import OPSICLIGroup
@@ -219,6 +219,11 @@ def set_action_request(ctx: click.Context, **kwargs: str | bool) -> None:
 	is_flag=True,
 )
 @click.option(
+	"--ignore-trigger-errors",
+	help="Warn on trigger request errors and keep waiting for installation events. Requires --wait-for-installation.",
+	is_flag=True,
+)
+@click.option(
 	"--installation-status",
 	help="Status to wait for with --wait-for-installation.",
 	type=click.Choice(["installed", "not_installed"]),
@@ -246,6 +251,7 @@ def trigger_event(
 	wakeup_timeout: float,
 	products: tuple[str, ...],
 	wait_for_installation: bool,
+	ignore_trigger_errors: bool,
 	installation_status: str,
 	start_timeout: float,
 	timeout: float | None,
@@ -256,6 +262,8 @@ def trigger_event(
 	if wait_for_installation and not products:
 		raise click.UsageError("--wait-for-installation requires at least one product.")
 	if not wait_for_installation:
+		if ignore_trigger_errors:
+			raise click.UsageError("--ignore-trigger-errors requires --wait-for-installation.")
 		if products:
 			raise click.UsageError("PRODUCTS require --wait-for-installation.")
 		if any(
@@ -266,7 +274,16 @@ def trigger_event(
 		raise click.UsageError("--start-timeout and --timeout must be finite.")
 
 	worker = HostControlWorker(ctx.obj)
-	trigger = partial(worker.trigger_event, event, wakeup, wakeup_timeout=wakeup_timeout)
+
+	def trigger() -> None:
+		"""Trigger once, optionally leaving installation events to determine success."""
+		try:
+			worker.trigger_event(event, wakeup, wakeup_timeout=wakeup_timeout)
+		except (OpsiError, OSError, RuntimeError) as err:
+			if not ignore_trigger_errors:
+				raise
+			logger.warning("Failed to trigger event %r; ignoring trigger error and continuing to wait for installations: %s", event, err)
+
 	if not wait_for_installation or config.dry_run:
 		trigger()
 		if wait_for_installation:
