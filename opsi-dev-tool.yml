@@ -58,8 +58,9 @@ pyinstaller:
     - opsicli
 
 jenkins-test:
+  PIPELINE: localboot-test
   ACTIONREQUEST: setup,setup,uninstall,uninstall,setup
   PRODUCTS: opsi-cli,opsi-cli,opsi-cli,opsi-cli,opsi-cli
   SNAPSHOT: patched
   PROPERTIES: {}
-  SYSTEMS: winx64,linux,macos
+  SYSTEMS: winx64,macarm64,alma,debian,mint,opensuse,oracle,redhat,rocky,sle,ubuntu
