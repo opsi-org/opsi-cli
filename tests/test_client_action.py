@@ -702,7 +702,7 @@ def test_set_action_request_unknown_type(admin_service_client: ServiceClient) ->
 		cmd = ["client-action", "--clients", CLIENT1, "set-action-request", "--products", PRODUCT1, "--set-action-request", "nonexistent"]
 		exit_code, _stdout, _stderr = run_cli(cmd)
 		assert exit_code == 1
-		assert "Bad action request: 'nonexistent'" in _stderr
+		assert "Invalid value 'nonexistent' for action request" in _stderr
 
 
 @pytest.mark.opsi_service
