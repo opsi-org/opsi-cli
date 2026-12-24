@@ -32,7 +32,6 @@ from opsicli.config import ConfigValueSource, config
 from opsicli.decorators import dry_run_capable
 from opsicli.io import OutputType, console_print, get_progress, write_output
 from opsicli.plugin import OPSICLIPlugin, plugin_manager
-from opsicli.types import File
 from opsicli.utils import (
 	ProgressCallbackAdapter,
 	add_to_env_variable,

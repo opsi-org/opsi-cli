@@ -23,7 +23,6 @@ from opsi.logging import get_logger
 from opsicli.cli_helpers import OPSICLIGroup
 from opsicli.config import config
 from opsicli.decorators import dry_run_capable
-from opsicli.io import deprecation_warning
 from opsicli.messagebus import DEFAULT_START_TIMEOUT, EventMessagebusConnection, wait_for_product_installations
 from opsicli.plugin import OPSICLIPlugin
 
