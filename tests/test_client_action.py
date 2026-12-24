@@ -218,7 +218,7 @@ def test_set_action_request_group(admin_service_client: ServiceClient) -> None:
 		for poc in pocs:
 			assert poc.actionRequest == "setup"
 
-		cmd += ["--request-type", "none"]
+		cmd += ["--set-action-request", "none"]
 		exit_code, _stdout, _stderr = run_cli(cmd)
 		assert exit_code == 0
 		pocs = admin_service_client.jsonrpc(
@@ -686,7 +686,7 @@ def test_set_action_request_excludes(admin_service_client: ServiceClient) -> Non
 			else:
 				assert poc.actionRequest in (None, "none")
 
-		cmd += ["--request-type", "none"]
+		cmd += ["--set-action-request", "none"]
 		exit_code, _stdout, _stderr = run_cli(cmd)
 		assert exit_code == 0
 		pocs = admin_service_client.jsonrpc(
