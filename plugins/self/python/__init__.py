@@ -283,31 +283,14 @@ def setup_shell_completion(ctx: click.Context, shell: str, completion_file: Path
 	default=False,
 	show_default=True,
 )
-@click.option(
-	"--system/--no-system",
-	is_flag=True,
-	help="Install system-wide (deprecated, please use --location).",
-	default=None,
-	show_default=True,
-)
-@click.option(
-	"--binary-path",
-	type=File,
-	help="File path to store binary at (deprecated, please use --location).",
-)
 @click.pass_context
 @dry_run_capable
-def install(ctx: click.Context, location: str, no_add_to_path: bool, system: bool | None, binary_path: Path | None = None) -> None:
+def install(ctx: click.Context, location: str, no_add_to_path: bool) -> None:
 	"""
 	opsi-cli self install subcommand.
 
 	Installs opsi-cli binary and configuration files to the system.
 	"""
-	if binary_path:
-		location = str(binary_path)
-	elif system is not None:
-		location = "system" if system else "user"
-
 	binary_paths = get_binary_paths(location)
 
 	src_binary = sys.executable
@@ -449,21 +432,9 @@ def upgrade(ctx: click.Context, branch: str, source_url: str, location: str, all
 	help="Where to install opsi-cli. Can be 'user' (default), 'system', 'current', 'all' or an explicit path.\n",
 	default="user",
 )
-@click.option(
-	"--system/--no-system",
-	is_flag=True,
-	help="Install system-wide (deprecated, please use --location).",
-	default=None,
-	show_default=True,
-)
-@click.option(
-	"--binary-path",
-	type=File,
-	help="File path to find binary at (deprecated, please use --location)",
-)
 @click.pass_context
 @dry_run_capable
-def uninstall(ctx: click.Context, location: str, system: bool | None = None, binary_path: Path | None = None) -> None:
+def uninstall(ctx: click.Context, location: str) -> None:
 	"""
 	opsi-cli self uninstall subcommand.
 

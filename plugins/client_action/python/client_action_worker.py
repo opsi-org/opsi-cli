@@ -20,7 +20,7 @@ from opsi.opsi.service.model.object import Group as GroupObject
 from opsi.opsi.service.model.object import ObjectToGroup, OpsiClient
 from opsi.opsi.service.model.type import to_action_request, to_group_id, to_host_id, to_network_address
 
-from opsicli.io import deprecation_warning, get_separated_entries
+from opsicli.io import get_separated_entries
 from opsicli.opsiservice import get_service_connection
 from opsicli.types import OpsiCliRuntimeError
 
@@ -126,10 +126,8 @@ class ClientActionWorker:
 		all_clients: set[str] = {client.id for client in self.service.jsonrpc("host_getObjects", [[], {"type": "OpsiClient"}])}
 
 		if not args.clients and not args.client_groups and not args.ip_addresses and not args.clients_from_depots and self.default_all:
-			deprecation_warning(
-				"No clients selected, defaulting to all clients.\nThis is deprecated, please use `--clients all` to select all clients.\n"
-			)
-			args.clients = {"all"}
+			raise NoClientsSelected("No clients selected")
+
 		if "all" in args.clients:
 			self.clients = all_clients
 		else:

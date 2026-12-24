@@ -593,13 +593,6 @@ def meta_edit_set_package_version(ctx: click.Context, source_dir: Path, version:
 @click.argument("packages", nargs=-1, required=True, type=str, shell_complete=complete_package_path)
 @click.option("--depots", help="Depot ID(s) (see --input-separator) or 'all'. Default is configserver.")
 @click.option(
-	"--update-properties",
-	is_flag=True,
-	help="Deprecated, please use `--properties ask`.",
-	default=False,
-	hidden=True,
-)
-@click.option(
 	"--properties",
 	type=click.Choice(["keep", "ask", "package"], case_sensitive=False),
 	help=(
@@ -619,7 +612,6 @@ def install(
 	depots: str,
 	force: bool,
 	new_product_id: str | None,
-	update_properties: bool,
 	properties: Literal["keep", "ask", "package"],
 	setup_where_installed: bool,
 	setup_where_installed_with_dependencies: bool,
@@ -630,12 +622,6 @@ def install(
 	This subcommand is used to install opsi packages.
 	"""
 	logger.trace("install package")
-	if update_properties:
-		console_print(
-			"The `--update-properties` option is deprecated, please use `--properties ask` instead.\n",
-			output_type=OutputType.WARNING_MESSAGE,
-		)
-		properties = "ask"
 
 	service_client = get_service_connection()
 	with TempDir() as temp_dir:

@@ -131,13 +131,6 @@ def cli(ctx: click.Context, **kwargs: str | bool | None) -> None:
 	default=False,
 )
 @click.option(
-	"--request-type",
-	help="Deprecated, please use `--set-action-request`.",
-	show_default=False,
-	default=None,
-	hidden=True,
-)
-@click.option(
 	"--set-action-request",
 	help="The action request to set.",
 	show_default=True,
@@ -183,12 +176,6 @@ def set_action_request(ctx: click.Context, **kwargs: str | bool) -> None:
 	Set action requests for OPSI clients with dependencies.
 	"""
 	worker = SetActionRequestWorker(ctx.obj)
-
-	request_type = kwargs.pop("request_type", None)
-	if request_type:
-		deprecation_warning("The `--request-type` option is deprecated, please use `--set-action-request` instead.\n")
-		kwargs["set_action_request"] = request_type
-
 	worker.set_action_request(SetActionRequestArgs(**kwargs))  # ty: ignore[invalid-argument-type]
 
 
